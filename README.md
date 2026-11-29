@@ -57,7 +57,9 @@ WebAssembly core runs in a Web Worker and reads the file through
 - **Chrome and Edge:** a "Save as" dialog opens, and the file is written
   straight to the chosen location as it is produced.
 - **Firefox and Safari:** the file is written to the browser's private
-  storage and then downloaded with the chosen name.
+  storage (OPFS) and then downloaded with the chosen name. This path is
+  implemented but has only been tested in Chrome so far. Very large outputs
+  may hit the browser's storage quota.
 
 ## Running it offline
 
@@ -92,7 +94,13 @@ Options: `--port N` and `--no-open`.
 - With a speed change, transients in the audio can shift by up to about
   12 ms. This is inherent to time stretching and well below what is
   noticeable as lip-sync error.
+- Re-encoded video (crop) is written as H.264 when the browser supports it,
+  even if the source was HEVC. HEVC, VP9 and AV1 are fallbacks.
+- A speed-up of the video without a crop copies every frame, so 4× of a
+  30 fps video becomes a 120 fps file.
 - Encrypted (DRM) files cannot be processed.
+- Tested in Chrome on macOS. Edge should behave the same. Firefox and
+  Safari are untested.
 
 ## Tests
 

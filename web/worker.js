@@ -308,7 +308,8 @@ async function doExport(m) {
   const job = sess.export(JSON.stringify(settings));
   const summary = JSON.parse(job.summary_json());
   summary.quality = Number(settings.quality) || 0.75;
-  const writer = m.target.kind === 'handle' ? new HandleWriter(m.target.handle) : new OpfsWriter(m.target.name);
+  let writer = m.target.kind === 'handle' ? new HandleWriter(m.target.handle) : new OpfsWriter(m.target.name);
+  let target = m.target.kind, outName = m.target.name;
   const hasVideoJob = summary.jobs.some((j) => j.kind === 'video');
   const audioJobs = summary.jobs.filter((j) => j.kind === 'audio');
   const weights = { copy: Math.max(1, summary.copy_bytes / 50e6) };
@@ -320,7 +321,18 @@ async function doExport(m) {
   try {
     // 1. Encoded audio is produced first and held in memory (small).
     for (const a of audioJobs) { checkCancel(); await encodeAudio(a, job, summary, prog); }
-    await writer.open(); opened = true;
+    try {
+      await writer.open();
+    } catch (e) {
+      if (target !== 'handle') throw e;
+      // The chosen file could not be opened for writing: fall back to the
+      // browser's private storage followed by a download.
+      outName = 'msnip-out-' + Date.now() + '.' + summary.ext;
+      writer = new OpfsWriter(outName);
+      target = 'opfs';
+      await writer.open();
+    }
+    opened = true;
     let copied = 0;
     if (!hasVideoJob) {
       job.plan();
@@ -335,7 +347,7 @@ async function doExport(m) {
     const size = job.output_size();
     await writer.close();
     prog.set('copy', 1, 'Done');
-    post({ type: 'exported', id: m.id, size, seconds: (performance.now() - t0) / 1000, summary, target: m.target.kind, name: m.target.name });
+    post({ type: 'exported', id: m.id, size, seconds: (performance.now() - t0) / 1000, summary, target, name: outName, fellBack: target !== m.target.kind });
   } catch (e) {
     if (opened) await writer.abort();
     const msg = errMsg(e);
@@ -612,7 +624,6 @@ async function encodeVideo(vj, job, summary, writer, prog) {
   });
   encoder.configure(cfg);
   const total = vj.last - vj.first + 1;
-  let decodedCount = 0;
   let lastSlot = -1;
   let lastKeyUs = -Infinity;
   const frameDurUs = 1e6 / srcFps;
@@ -661,7 +672,6 @@ async function encodeVideo(vj, job, summary, writer, prog) {
   };
   const decoder = new VideoDecoder({
     output: (frame) => {
-      decodedCount++;
       inFlight++;
       chain = chain.then(() => encodeOne(frame));
     },

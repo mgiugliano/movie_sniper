@@ -719,16 +719,16 @@ async function runExport(target, name) {
       el.progText.textContent = `${m.label} · ${(m.frac * 100).toFixed(0)}% · ${m.elapsed.toFixed(1)} s`;
     });
     exportId++;
-    if (target.kind === 'opfs' && !window.__msnipTest) {
+    if (r.target === 'opfs' && !window.__msnipTest) {
       const root = await navigator.storage.getDirectory();
-      const f = await (await root.getFileHandle(target.name)).getFile();
+      const f = await (await root.getFileHandle(r.name)).getFile();
       const url = URL.createObjectURL(f);
       const a = document.createElement('a');
       a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 120000);
     }
     el.progBar.style.width = '100%';
-    toast(`Saved ${name} · ${fmtBytes(r.size)} in ${r.seconds.toFixed(1)} s`);
+    toast(`Saved ${name} · ${fmtBytes(r.size)} in ${r.seconds.toFixed(1)} s${r.fellBack ? ' (the chosen location could not be written; downloaded instead)' : ''}`);
     return r;
   } catch (e) {
     if (e.cancelled) toast('Save cancelled.');
@@ -851,6 +851,15 @@ if (new URLSearchParams(location.search).has('test')) {
       const name = OPFS_PREFIX + Date.now() + '.' + S.ext;
       const r = await runExport({ kind: 'opfs', name }, outputName());
       return { name, size: r.size, seconds: r.seconds, summary: r.summary };
+    },
+    // Exercises the File System Access writer (the Chrome "Save as" path)
+    // with an OPFS file handle.
+    async exportHandle() {
+      const name = OPFS_PREFIX + 'h' + Date.now() + '.' + S.ext;
+      const root = await navigator.storage.getDirectory();
+      const handle = await root.getFileHandle(name, { create: true });
+      const r = await runExport({ kind: 'handle', handle }, outputName());
+      return { name: r.target === 'handle' ? name : r.name, size: r.size, seconds: r.seconds, summary: r.summary, target: r.target, fellBack: r.fellBack };
     },
     async read(name, off, len) {
       const root = await navigator.storage.getDirectory();

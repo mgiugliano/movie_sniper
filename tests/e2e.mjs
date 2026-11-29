@@ -16,10 +16,12 @@ const CHROME = process.env.CHROME || '/Applications/Google Chrome.app/Contents/M
 const PORT = 17399;
 const only = process.argv[2];
 
-const server = spawn(path.join(root, 'target/release/movie-sniper'), ['--no-open', '--port', String(PORT)], { stdio: 'ignore' });
-for (let i = 0; ; i++) { // wait until the launcher answers
-  try { const r = await fetch(`http://127.0.0.1:${PORT}/`); if (r.ok) break; } catch {}
-  if (i > 50) throw new Error('launcher did not start');
+// BASE=https://... runs the suite against a deployed copy instead of the launcher.
+const BASE = process.env.BASE || `http://127.0.0.1:${PORT}/`;
+const server = process.env.BASE ? null : spawn(path.join(root, 'target/release/movie-sniper'), ['--no-open', '--port', String(PORT)], { stdio: 'ignore' });
+for (let i = 0; ; i++) { // wait until the app answers
+  try { const r = await fetch(BASE); if (r.ok) break; } catch {}
+  if (i > 50) throw new Error('app did not respond at ' + BASE);
   await new Promise((r) => setTimeout(r, 100));
 }
 
@@ -29,7 +31,7 @@ const logs = [];
 page.on('console', (m) => logs.push(`[${m.type()}] ${m.text()}`));
 page.on('pageerror', (e) => logs.push(`[pageerror] ${e.message}`));
 await page.setViewport({ width: 1400, height: 900 });
-await page.goto(`http://127.0.0.1:${PORT}/?test`, { waitUntil: 'load' });
+await page.goto(BASE + '?test', { waitUntil: 'load' });
 
 const sh = (cmd, args) => execFileSync(cmd, args, { encoding: 'utf8', maxBuffer: 1 << 30 });
 const probe = (f) => JSON.parse(sh('ffprobe', ['-v', 'error', '-show_entries', 'format=duration:stream=codec_type,codec_name,width,height,sample_rate,channels,start_time,duration,nb_frames:stream_side_data=rotation', '-of', 'json', f]));
@@ -75,11 +77,12 @@ async function load(file) {
   await page.waitForFunction(() => window.__msnipTest.state.info && document.getElementById('busy').hidden, { timeout: 30000 });
   await page.waitForFunction(() => window.__msnipTest.thumbsDrawn() > 0 || window.__msnipTest.state.vtrack == null, { timeout: 30000 }).catch(() => {});
 }
-async function exportCase(name, file, opts) {
+async function exportCase(name, file, opts, viaHandle = false) {
   await load(file);
   const plan = await page.evaluate((o) => window.__msnipTest.set(o), opts);
   if (!plan.ok) throw new Error('plan failed: ' + plan.error);
-  const r = await page.evaluate(() => window.__msnipTest.export());
+  const r = await page.evaluate((h) => (h ? window.__msnipTest.exportHandle() : window.__msnipTest.export()), viaHandle);
+  if (viaHandle && (r.target !== 'handle' || r.fellBack)) throw new Error('handle writer was not used (fell back to ' + r.target + ')');
   const ext = r.summary.ext;
   const dest = path.join(outDir, `e2e_${name}.${ext}`);
   const fd = fs.openSync(dest, 'w');
@@ -239,6 +242,23 @@ await test('fragmented input copy', async () => {
   return '';
 });
 
+await test('save-as path (FileSystemWritableFileStream): copy', async () => {
+  const r = await exportCase('handle_copy', 'h264_aac_faststart.mp4', { start: 3.3, end: 7.9, speed: 1, audio: 'keep', crop: null }, true);
+  const a = fs.readFileSync(r.dest), b = fs.readFileSync(path.join(outDir, 'e2e_copy.mp4'));
+  expect(a.equals(b), 'differs from the OPFS-writer output');
+  return `${a.length} bytes, identical`;
+});
+await test('save-as path (FileSystemWritableFileStream): crop with mdat patch', async () => {
+  const r = await exportCase('handle_crop', 'h264_aac_faststart.mp4', { start: 5, end: 9, speed: 1, audio: 'keep', crop: { x: 320, y: 120, w: 640, h: 360 }, quality: 1.6 }, true);
+  const p = probe(r.dest);
+  expect(near(Number(p.format.duration), 4, 0.06), `duration ${p.format.duration}`);
+  expect(videoFrames(r.dest) === 120, 'frames');
+  const db = psnrFrames(path.join(media, 'h264_aac_faststart.mp4'), r.dest, 150, [640, 360, 320, 120]);
+  expect(db > 40, `PSNR ${db}`);
+  sh('ffmpeg', ['-v', 'error', '-xerror', '-i', r.dest, '-f', 'null', '-']);
+  return `PSNR ${db.toFixed(1)} dB, decodes without errors`;
+});
+
 function onsets(x, sr) {
   const r = []; let last = -1e9;
   for (let i = 0; i < x.length; i++) if (Math.abs(x[i]) > 8000 && i - last > sr * 0.2) { r.push(i / sr); last = i; }
@@ -273,5 +293,5 @@ console.log('\n' + results.filter((r) => r[1] !== 'ok').length + ' failures of '
 const errs = logs.filter((l) => /error|pageerror/i.test(l));
 if (errs.length) console.log('browser console errors:\n' + errs.slice(0, 20).join('\n'));
 await browser.close();
-server.kill();
+server?.kill();
 process.exit(results.some((r) => r[1] !== 'ok') ? 1 : 0);
