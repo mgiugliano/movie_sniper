@@ -1,0 +1,277 @@
+// End-to-end tests: runs the real app (served by the launcher binary) in
+// headless Chrome, exports through the UI code path into OPFS, reads the result
+// back and verifies it with ffprobe/ffmpeg.
+//   node tests/e2e.mjs            (after ./build.sh and tests/gen_media.sh)
+import puppeteer from 'puppeteer-core';
+import { spawn, execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const media = path.join(root, 'tests/media');
+const outDir = path.join(root, 'tests/out');
+fs.mkdirSync(outDir, { recursive: true });
+const CHROME = process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const PORT = 17399;
+const only = process.argv[2];
+
+const server = spawn(path.join(root, 'target/release/movie-sniper'), ['--no-open', '--port', String(PORT)], { stdio: 'ignore' });
+for (let i = 0; ; i++) { // wait until the launcher answers
+  try { const r = await fetch(`http://127.0.0.1:${PORT}/`); if (r.ok) break; } catch {}
+  if (i > 50) throw new Error('launcher did not start');
+  await new Promise((r) => setTimeout(r, 100));
+}
+
+const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ['--autoplay-policy=no-user-gesture-required'] });
+const page = await browser.newPage();
+const logs = [];
+page.on('console', (m) => logs.push(`[${m.type()}] ${m.text()}`));
+page.on('pageerror', (e) => logs.push(`[pageerror] ${e.message}`));
+await page.setViewport({ width: 1400, height: 900 });
+await page.goto(`http://127.0.0.1:${PORT}/?test`, { waitUntil: 'load' });
+
+const sh = (cmd, args) => execFileSync(cmd, args, { encoding: 'utf8', maxBuffer: 1 << 30 });
+const probe = (f) => JSON.parse(sh('ffprobe', ['-v', 'error', '-show_entries', 'format=duration:stream=codec_type,codec_name,width,height,sample_rate,channels,start_time,duration,nb_frames:stream_side_data=rotation', '-of', 'json', f]));
+function audioSamples(f) {
+  const b = execFileSync('ffmpeg', ['-v', 'error', '-i', f, '-map', '0:a:0', '-f', 's16le', '-ac', '1', '-'], { maxBuffer: 1 << 30 });
+  return new Int16Array(b.buffer, b.byteOffset, b.byteLength >> 1);
+}
+function domFreq(x, sr) { // zero-crossing frequency of the middle half
+  const a = Math.floor(x.length / 4), b = Math.floor(x.length * 3 / 4);
+  let zc = 0;
+  for (let i = a + 1; i < b; i++) if (x[i - 1] <= 0 && x[i] > 0) zc++;
+  return zc / ((b - a) / sr);
+}
+function videoFrames(f) {
+  const out = sh('ffmpeg', ['-v', 'error', '-i', f, '-map', '0:v:0', '-f', 'framemd5', '-']);
+  return out.split('\n').filter((l) => l && !l.startsWith('#')).length;
+}
+// Y-plane PSNR between source frames [first, first+n) cropped by ffmpeg and the
+// first n output frames. Raw extraction with passthrough timing (no frame
+// duplication); ffmpeg applies display rotation to both sides.
+function rawYuv(file, vf, n) {
+  const args = ['-v', 'error', '-i', file];
+  if (vf) args.push('-vf', vf);
+  args.push('-fps_mode', 'passthrough', '-frames:v', String(n), '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-');
+  return execFileSync('ffmpeg', args, { maxBuffer: 1 << 30 });
+}
+// Compares the Y planes only (no colour conversion is involved).
+function psnrFrames(src, out, first, crop, n = 20) {
+  const [w, h, x, y] = crop;
+  const a = rawYuv(src, `select=gte(n\\,${first}),crop=${w}:${h}:${x}:${y}`, n);
+  const b = rawYuv(out, null, n);
+  const F = w * h * 3 / 2;
+  if (a.length !== b.length || a.length % F) return NaN;
+  let se = 0, cnt = 0;
+  for (let f = 0; f < a.length / F; f++) for (let i = 0; i < w * h; i++) { const d = a[f * F + i] - b[f * F + i]; se += d * d; cnt++; }
+  return se === 0 ? 99 : 10 * Math.log10((255 * 255) / (se / cnt));
+}
+
+async function load(file) {
+  const input = await page.$('#fileInput');
+  await page.evaluate(() => { window.__msnipTest.state.info = null; });
+  await input.uploadFile(path.join(media, file));
+  await page.waitForFunction(() => window.__msnipTest.state.info && document.getElementById('busy').hidden, { timeout: 30000 });
+  await page.waitForFunction(() => window.__msnipTest.thumbsDrawn() > 0 || window.__msnipTest.state.vtrack == null, { timeout: 30000 }).catch(() => {});
+}
+async function exportCase(name, file, opts) {
+  await load(file);
+  const plan = await page.evaluate((o) => window.__msnipTest.set(o), opts);
+  if (!plan.ok) throw new Error('plan failed: ' + plan.error);
+  const r = await page.evaluate(() => window.__msnipTest.export());
+  const ext = r.summary.ext;
+  const dest = path.join(outDir, `e2e_${name}.${ext}`);
+  const fd = fs.openSync(dest, 'w');
+  const CH = 8 << 20;
+  for (let off = 0; off < r.size; off += CH) {
+    const b64 = await page.evaluate((n, o, l) => window.__msnipTest.read(n, o, l), r.name, off, Math.min(CH, r.size - off));
+    fs.writeSync(fd, Buffer.from(b64, 'base64'));
+  }
+  fs.closeSync(fd);
+  await page.evaluate((n) => window.__msnipTest.remove(n), r.name);
+  return { dest, summary: r.summary, seconds: r.seconds, plan: plan.summary };
+}
+
+const results = [];
+async function test(name, fn) {
+  if (only && !name.includes(only)) return;
+  const t0 = Date.now();
+  try {
+    const notes = await fn();
+    results.push([name, 'ok', notes || '']);
+    console.log(`ok    ${name} (${((Date.now() - t0) / 1000).toFixed(1)} s) ${notes || ''}`);
+  } catch (e) {
+    results.push([name, 'FAIL', e.message]);
+    console.log(`FAIL  ${name}: ${e.message}`);
+  }
+}
+function expect(cond, msg) { if (!cond) throw new Error(msg); }
+const near = (a, b, tol) => Math.abs(a - b) <= tol;
+
+await test('copy trim is byte-identical to the native CLI', async () => {
+  const r = await exportCase('copy', 'h264_aac_faststart.mp4', { start: 3.3, end: 7.9, speed: 1, audio: 'keep', crop: null });
+  expect(r.summary.jobs.length === 0, 'should be a copy');
+  const cli = path.join(outDir, 'cli_copy.mp4');
+  sh(path.join(root, 'target/release/msnip-cli'), ['cut', path.join(media, 'h264_aac_faststart.mp4'), cli, '3.3', '7.9', '1', 'keep']);
+  const a = fs.readFileSync(r.dest), b = fs.readFileSync(cli);
+  expect(a.equals(b), `bytes differ (${a.length} vs ${b.length})`);
+  return `${a.length} bytes`;
+});
+
+await test('speed 2x with audio (WSOLA + AAC re-encode)', async () => {
+  const r = await exportCase('speed2', 'h264_aac_faststart.mp4', { start: 2, end: 12, speed: 2, audio: 'keep', crop: null });
+  const p = probe(r.dest);
+  const v = p.streams.find((s) => s.codec_type === 'video'), a = p.streams.find((s) => s.codec_type === 'audio');
+  expect(v && a, 'missing streams');
+  expect(near(Number(p.format.duration), 5, 0.06), `duration ${p.format.duration}`);
+  const x = audioSamples(r.dest);
+  const sr = Number(a.sample_rate);
+  expect(near(x.length / sr, 5, 0.03), `audio length ${x.length / sr}`);
+  const f = domFreq(x, sr);
+  expect(near(f, 440, 6), `pitch not preserved: ${f.toFixed(1)} Hz`);
+  expect(videoFrames(r.dest) === 300, `video frames ${videoFrames(r.dest)} (expected all 300 source frames)`);
+  return `audio ${a.codec_name} ${sr} Hz, ${f.toFixed(1)} Hz tone, start ${a.start_time}`;
+});
+
+await test('crop re-encode (H.264)', async () => {
+  const crop = { x: 320, y: 120, w: 640, h: 360 };
+  const r = await exportCase('crop', 'h264_aac_faststart.mp4', { start: 5, end: 9, speed: 1, audio: 'keep', crop, quality: 1.6 });
+  const p = probe(r.dest);
+  const v = p.streams.find((s) => s.codec_type === 'video');
+  expect(v.width === 640 && v.height === 360, `dims ${v.width}x${v.height}`);
+  expect(near(Number(p.format.duration), 4, 0.06), `duration ${p.format.duration}`);
+  const n = videoFrames(r.dest);
+  expect(n === 120, `frames ${n}`);
+  const db = psnrFrames(path.join(media, 'h264_aac_faststart.mp4'), r.dest, 150, [640, 360, 320, 120]);
+  expect(db > 40, `PSNR vs source crop ${db}`);
+  const a = p.streams.find((s) => s.codec_type === 'audio');
+  expect(a && a.codec_name === 'aac', 'audio should be copied');
+  return `${v.codec_name}, PSNR ${db.toFixed(1)} dB, ${r.seconds.toFixed(2)} s`;
+});
+
+await test('crop + speed 1.5 + mute', async () => {
+  const r = await exportCase('cropspeed', 'h264_aac_faststart.mp4', { start: 0, end: 6, speed: 1.5, audio: 'mute', crop: { x: 0, y: 0, w: 720, h: 720 } });
+  const p = probe(r.dest);
+  const v = p.streams.find((s) => s.codec_type === 'video');
+  expect(!p.streams.some((s) => s.codec_type === 'audio'), 'audio should be muted');
+  expect(v.width === 720 && v.height === 720, `dims ${v.width}x${v.height}`);
+  expect(near(Number(p.format.duration), 4, 0.06), `duration ${p.format.duration}`);
+  return '';
+});
+
+await test('crop on rotated video keeps display orientation', async () => {
+  // Display is 720x1280 (rotated). Crop the top half in display coordinates.
+  const r = await exportCase('croprot', 'rotated90.mp4', { start: 1, end: 3, speed: 1, audio: 'keep', crop: { x: 0, y: 0, w: 720, h: 640 } });
+  const p = probe(r.dest);
+  const v = p.streams.find((s) => s.codec_type === 'video');
+  const rot = v.side_data_list?.find((d) => 'rotation' in d)?.rotation;
+  // Coded is landscape; displayed size after rotation must be 720 x 640.
+  const dw = Math.abs(rot) === 90 ? v.height : v.width, dh = Math.abs(rot) === 90 ? v.width : v.height;
+  expect(dw === 720 && dh === 640, `display ${dw}x${dh} (coded ${v.width}x${v.height}, rotation ${rot})`);
+  // Compare against the source rendered with rotation applied, then cropped.
+  const db = psnrFrames(path.join(media, 'rotated90.mp4'), r.dest, 30, [720, 640, 0, 0]);
+  expect(db > 40, `PSNR ${db}`);
+  return `coded ${v.width}x${v.height}, rotation ${rot}, PSNR ${db.toFixed(1)} dB`;
+});
+
+await test('detach audio only (m4a, lossless)', async () => {
+  const r = await exportCase('audioonly', 'h264_aac_faststart.mp4', { start: 1.5, end: 11.5, speed: 1, audio: 'only', crop: null });
+  expect(r.summary.ext === 'm4a', 'ext ' + r.summary.ext);
+  const p = probe(r.dest);
+  expect(p.streams.length === 1 && p.streams[0].codec_type === 'audio', 'streams');
+  const x = audioSamples(r.dest);
+  expect(near(x.length / 48000, 10, 0.005), `length ${x.length / 48000}`);
+  return '';
+});
+
+await test('PCM audio at 1.5x (PCM decode path)', async () => {
+  const r = await exportCase('pcm15', 'pcm.mov', { start: 0, end: 9, speed: 1.5, audio: 'keep', crop: null });
+  const p = probe(r.dest);
+  const a = p.streams.find((s) => s.codec_type === 'audio');
+  const x = audioSamples(r.dest);
+  const sr = Number(a.sample_rate);
+  expect(near(x.length / sr, 6, 0.03), `audio length ${x.length / sr}`);
+  expect(near(domFreq(x, sr), 440, 6), `pitch ${domFreq(x, sr)}`);
+  return `${a.codec_name}`;
+});
+
+await test('Opus audio at 0.5x', async () => {
+  const r = await exportCase('opus05', 'opus.mp4', { start: 4, end: 8, speed: 0.5, audio: 'keep', crop: null });
+  const p = probe(r.dest);
+  const a = p.streams.find((s) => s.codec_type === 'audio');
+  const x = audioSamples(r.dest);
+  const sr = Number(a.sample_rate);
+  expect(near(x.length / sr, 8, 0.03), `audio length ${x.length / sr}`);
+  expect(near(domFreq(x, sr), 440, 6), `pitch ${domFreq(x, sr)}`);
+  expect(near(Number(p.format.duration), 8, 0.06), `duration ${p.format.duration}`);
+  return `${a.codec_name} start ${a.start_time}`;
+});
+
+await test('NTSC 23.976 + 44.1 kHz at 2x', async () => {
+  const r = await exportCase('ntsc2', 'ntsc_44k.mp4', { start: 1, end: 11, speed: 2, audio: 'keep', crop: null });
+  const p = probe(r.dest);
+  const a = p.streams.find((s) => s.codec_type === 'audio');
+  const x = audioSamples(r.dest);
+  const sr = Number(a.sample_rate);
+  const want = (r.summary.end - r.summary.start) / 2;
+  expect(near(x.length / sr, want, 0.03), `audio length ${x.length / sr} vs ${want}`);
+  expect(near(domFreq(x, sr), 300, 6), `pitch ${domFreq(x, sr)}`);
+  return `${sr} Hz`;
+});
+
+await test('HEVC crop', async () => {
+  const r = await exportCase('hevccrop', 'hevc_aac.mov', { start: 2, end: 5, speed: 1, audio: 'keep', crop: { x: 100, y: 100, w: 800, h: 450 } });
+  const p = probe(r.dest);
+  const v = p.streams.find((s) => s.codec_type === 'video');
+  expect(v.width === 800 && v.height === 450, `dims ${v.width}x${v.height}`);
+  expect(r.summary.ext === 'mov', 'container should stay mov');
+  const db = psnrFrames(path.join(media, 'hevc_aac.mov'), r.dest, 60, [800, 450, 100, 100]);
+  expect(db > 40, `PSNR ${db}`);
+  return `${v.codec_name}, PSNR ${db.toFixed(1)} dB`;
+});
+
+await test('fragmented input copy', async () => {
+  const r = await exportCase('frag', 'fragmented.mp4', { start: 4, end: 10, speed: 1, audio: 'keep', crop: null });
+  const p = probe(r.dest);
+  expect(near(Number(p.format.duration), 6, 0.08), `duration ${p.format.duration}`);
+  expect(videoFrames(r.dest) === 180, `frames ${videoFrames(r.dest)}`);
+  return '';
+});
+
+function onsets(x, sr) {
+  const r = []; let last = -1e9;
+  for (let i = 0; i < x.length; i++) if (Math.abs(x[i]) > 8000 && i - last > sr * 0.2) { r.push(i / sr); last = i; }
+  return r;
+}
+for (const [spd, s, e] of [[2, 2, 12], [0.5, 3, 6], [1.25, 0.5, 10.5]]) {
+  await test(`audio timing at ${spd}x (click track)`, async () => {
+    const r = await exportCase('clicks' + spd, 'clicks.mp4', { start: s, end: e, speed: spd, audio: 'keep', crop: null });
+    const x = audioSamples(r.dest);
+    const got = onsets(x, 48000);
+    const S0 = r.summary.start, E0 = r.summary.end;
+    const want = [];
+    for (let t = Math.ceil(S0); t < E0; t++) want.push((t - S0) / spd);
+    expect(got.length === want.length, `clicks ${got.length} vs ${want.length}: ${got.map((v) => v.toFixed(3))}`);
+    const err = Math.max(...got.map((g, i) => Math.abs(g - want[i])));
+    expect(err < 0.015, `click timing error ${(err * 1000).toFixed(1)} ms: got ${got.map((v) => v.toFixed(3))}`);
+    const len = x.length / 48000, wl = (E0 - S0) / spd;
+    expect(near(len, wl, 0.0025), `audio length ${len} vs ${wl}`);
+    return `max error ${(err * 1000).toFixed(1)} ms, length error ${((len - wl) * 1000).toFixed(1)} ms`;
+  });
+}
+await test('audio copy timing (click track, lossless)', async () => {
+  const r = await exportCase('clickscopy', 'clicks.mp4', { start: 2.5, end: 9.5, speed: 1, audio: 'keep', crop: null });
+  const got = onsets(audioSamples(r.dest), 48000);
+  const want = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5];
+  const err = Math.max(...got.map((g, i) => Math.abs(g - want[i])));
+  expect(got.length === want.length && err < 0.003, `got ${got.map((v) => v.toFixed(4))}`);
+  return `max error ${(err * 1000).toFixed(2)} ms`;
+});
+
+console.log('\n' + results.filter((r) => r[1] !== 'ok').length + ' failures of ' + results.length);
+const errs = logs.filter((l) => /error|pageerror/i.test(l));
+if (errs.length) console.log('browser console errors:\n' + errs.slice(0, 20).join('\n'));
+await browser.close();
+server.kill();
+process.exit(results.some((r) => r[1] !== 'ok') ? 1 : 0);

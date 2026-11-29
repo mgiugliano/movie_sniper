@@ -203,12 +203,44 @@ impl Export {
         }
         let (p, q) = speed_fraction(speed);
         let speed = p as f64 / q as f64;
-        let s = st.start.max(0.0);
-        let e = st.end.min(dur.max(st.end.min(dur)));
+        let mut s = st.start.max(0.0);
+        let mut e = if dur > 0.0 { st.end.min(dur) } else { st.end };
         if !(e > s) {
             return err("the selection is empty: the end must be after the start");
         }
         let audio_mode = st.audio.as_str();
+        // Snap the cut points to video frame boundaries so that every track is
+        // cut at the same instant and the frame showing at `start` is kept.
+        if audio_mode != "only" {
+            let vt = mv
+                .tracks
+                .iter()
+                .find(|t| t.kind == Kind::Video && t.tkhd_flags & 1 != 0)
+                .or_else(|| mv.tracks.iter().find(|t| t.kind == Kind::Video));
+            if let Some(t) = vt {
+                let eps = 1e-6;
+                let mut s_snap: Option<f64> = None;
+                let mut e_snap: Option<f64> = None;
+                for smp in &t.samples {
+                    let pt = t.pt(smp);
+                    let pe = pt + smp.dur as f64 / t.timescale as f64;
+                    if pt <= s + eps && pe > s + eps {
+                        s_snap = Some(s_snap.map_or(pt, |v: f64| v.max(pt)));
+                    }
+                    if pt >= e - eps {
+                        e_snap = Some(e_snap.map_or(pt, |v: f64| v.min(pt)));
+                    }
+                }
+                if let Some(v) = s_snap {
+                    s = v.max(0.0);
+                }
+                if let Some(v) = e_snap {
+                    if v > s {
+                        e = v;
+                    }
+                }
+            }
+        }
         if !matches!(audio_mode, "keep" | "mute" | "only") {
             return err("invalid audio mode");
         }
@@ -227,11 +259,7 @@ impl Export {
         } else {
             Container::Mp4
         };
-        let (container, ext) = if audio_mode == "only" && mv.is_qt {
-            (Container::Mov, "m4a")
-        } else {
-            (container, container.ext())
-        };
+        let ext = container.ext();
 
         let mut states: Vec<OutState> = vec![];
         let mut jobs: Vec<EncodeJob> = vec![];
@@ -250,22 +278,20 @@ impl Export {
                 }
                 Some(vi) => {
                     let t = &mv.tracks[vi];
-                    let disp_w = (t.tkhd_width >> 16) as f64;
-                    let disp_h = (t.tkhd_height >> 16) as f64;
                     let rot = t.rotation();
-                    // Display dims (after rotation) as the UI sees them.
-                    let (dw, dh) = if disp_w > 0.0 && disp_h > 0.0 {
-                        (disp_w, disp_h)
-                    } else if rot == 90 || rot == 270 {
-                        (t.codec.height as f64, t.codec.width as f64)
-                    } else {
-                        (t.codec.width as f64, t.codec.height as f64)
-                    };
+                    let par = t.codec.pasp.map(|(a, b)| a as f64 / b as f64).unwrap_or(1.0);
+                    // Pre-rotation display size (tkhd), falling back to coded size * PAR.
+                    let (mut pre_w, mut pre_h) = ((t.tkhd_width as f64) / 65536.0, (t.tkhd_height as f64) / 65536.0);
+                    if pre_w <= 0.0 || pre_h <= 0.0 {
+                        pre_w = t.codec.width as f64 * par;
+                        pre_h = t.codec.height as f64;
+                    }
+                    // Display size as the UI sees it (after rotation).
+                    let (dw, dh) = if rot == 90 || rot == 270 { (pre_h, pre_w) } else { (pre_w, pre_h) };
                     let crop = st.crop.as_ref().filter(|c| {
                         !(c.x <= 0.5 && c.y <= 0.5 && (c.w - dw).abs() < 1.0 && (c.h - dh).abs() < 1.0)
                     });
-                    let need_preroll = 0;
-                    let (k, j) = select_range(t, s, e, need_preroll).ok_or_else(|| crate::bytes::Error("no video frames in the selected range".into()))?;
+                    let (k, j) = select_range(t, s, e, 0).ok_or_else(|| crate::bytes::Error("no video frames in the selected range".into()))?;
                     if let Some(c) = crop {
                         if t.codec.webcodecs.is_none() {
                             return err(format!(
@@ -273,21 +299,24 @@ impl Export {
                                 t.codec.name
                             ));
                         }
-                        // Map display-space crop to coded (pre-rotation) space.
-                        let cw = t.codec.width as f64;
-                        let ch = t.codec.height as f64;
-                        let (rw, rh) = if rot == 90 || rot == 270 { (ch, cw) } else { (cw, ch) };
-                        let sx = rw / dw;
-                        let sy = rh / dh;
-                        let (x, y, w, h) = (c.x * sx, c.y * sy, c.w * sx, c.h * sy);
-                        let (x, y, w, h) = match rot {
-                            90 => (y, rw - x - w, h, w),
-                            180 => (rw - x - w, rh - y - h, w, h),
-                            270 => (rh - y - h, x, h, w),
-                            _ => (x, y, w, h),
+                        if t.codec.width == 0 || t.codec.height == 0 {
+                            return err("unknown video dimensions");
+                        }
+                        let (cx, cy) = (c.x.max(0.0), c.y.max(0.0));
+                        let (cw, chh) = (c.w.min(dw - cx).max(2.0), c.h.min(dh - cy).max(2.0));
+                        // Display rect -> pre-rotation rect.
+                        let (u, v, w, h) = match rot {
+                            90 => (cy, pre_h - cx - cw, chh, cw),
+                            180 => (pre_w - cx - cw, pre_h - cy - chh, cw, chh),
+                            270 => (pre_w - cy - chh, cx, chh, cw),
+                            _ => (cx, cy, cw, chh),
                         };
-                        let x0 = even_floor(x).min(t.codec.width.saturating_sub(2));
-                        let y0 = even_floor(y).min(t.codec.height.saturating_sub(2));
+                        // Pre-rotation display -> coded pixels.
+                        let sx = t.codec.width as f64 / pre_w;
+                        let sy = t.codec.height as f64 / pre_h;
+                        let (x, y, w, h) = (u * sx, v * sy, w * sx, h * sy);
+                        let x0 = even_floor(x.round()).min(t.codec.width.saturating_sub(2));
+                        let y0 = even_floor(y.round()).min(t.codec.height.saturating_sub(2));
                         let w0 = even_floor(w.round()).max(2).min((t.codec.width - x0) & !1);
                         let h0 = even_floor(h.round()).max(2).min((t.codec.height - y0) & !1);
                         let dur_src = t.media_duration_sec().max(1e-6);
@@ -312,10 +341,17 @@ impl Export {
                             src_bitrate: t.total_bytes as f64 * 8.0 / dur_src,
                             fps,
                         });
-                        // Display size of the cropped output (keeps pixel aspect).
-                        let par = t.codec.pasp.map(|(a, b)| a as f64 / b as f64).unwrap_or(1.0);
-                        let (ow, oh) = if rot == 90 || rot == 270 { (h0 as f64, w0 as f64 * par) } else { (w0 as f64 * par, h0 as f64) };
-                        let (ow, oh) = if rot == 90 || rot == 270 { (ow, oh) } else { (ow, oh) };
+                        // Pre-rotation display size of the cropped output (keeps pixel aspect).
+                        let ow = w0 as f64 * pre_w / t.codec.width as f64;
+                        let oh = h0 as f64 * pre_h / t.codec.height as f64;
+                        let mut matrix = t.matrix;
+                        let fx = |v: f64| (v * 65536.0).round() as i32;
+                        match rot {
+                            90 => { matrix[6] = fx(oh); matrix[7] = 0; }
+                            180 => { matrix[6] = fx(ow); matrix[7] = fx(oh); }
+                            270 => { matrix[6] = 0; matrix[7] = fx(ow); }
+                            _ => { matrix[6] = 0; matrix[7] = 0; }
+                        }
                         let mut ts = t.timescale as u64 * p;
                         if ts > 1_000_000 {
                             ts = 90000;
@@ -331,9 +367,9 @@ impl Export {
                             layer: 0,
                             alt_group: 0,
                             volume: 0,
-                            matrix: t.matrix,
-                            width: ((if rot == 90 || rot == 270 { oh } else { ow }) * 65536.0).round() as u32,
-                            height: ((if rot == 90 || rot == 270 { ow } else { oh }) * 65536.0).round() as u32,
+                            matrix,
+                            width: (ow * 65536.0).round() as u32,
+                            height: (oh * 65536.0).round() as u32,
                             media_header: vec![],
                             stsd: vec![],
                             samples: vec![],
@@ -474,7 +510,7 @@ impl Export {
     }
 
     /// Sets the sample description and timing for an encoded output track.
-    pub fn set_encoded_config(&mut self, out: usize, stsd: Vec<u8>, timescale: u32, edit_media_time: i64) -> Result<()> {
+    pub fn set_encoded_config(&mut self, out: usize, stsd: Vec<u8>, timescale: u32, edit_media_time: i64, seg_seconds: Option<f64>) -> Result<()> {
         let st = self.states.get_mut(out).ok_or_else(|| crate::bytes::Error("bad track".into()))?;
         if st.action != Action::Encode {
             return err("track is not encoded");
@@ -485,6 +521,9 @@ impl Export {
             st.sec_per_tick = 1.0 / timescale as f64;
         }
         st.track.edit_media_time = edit_media_time;
+        if let Some(sec) = seg_seconds.filter(|v| *v > 0.0) {
+            st.track.edit_seg = Some(sec);
+        }
         Ok(())
     }
 
@@ -538,7 +577,7 @@ impl Export {
         let tracks: Vec<OutTrack> = self.states.iter().map(|s| s.track.clone()).collect();
         let mut opts = MoovOpts {
             container: self.container,
-            movie_timescale: 1000,
+            movie_timescale: 90000,
             creation_time: self.creation_time,
             base: 0,
             force_co64: false,
@@ -693,6 +732,7 @@ impl Export {
         st.track.samples.push(OutSample { offset: pos, size: len, count: 1, dts: pts, pts, dur, sync, sdi: 1 });
         st.track.last_dur = dur;
         st.srcs.push(Src::External);
+        st.cursor = st.track.samples.len();
         self.push_src(Src::External, len as u64);
         Ok(())
     }
@@ -711,7 +751,7 @@ impl Export {
         let tracks: Vec<OutTrack> = self.states.iter().map(|s| s.track.clone()).collect();
         let opts = MoovOpts {
             container: self.container,
-            movie_timescale: 1000,
+            movie_timescale: 90000,
             creation_time: self.creation_time,
             base: 0,
             force_co64: false,
@@ -761,14 +801,38 @@ fn copy_track(t: &Track, id: u32, k: usize, j: usize, s: f64, e: f64, p: u64, q:
             ((x as f64) * (m as f64) * (q as f64) / (p as f64)).round() as i64
         }
     };
-    let base_dts = t.samples[k].dts;
+    // Uniform PCM groups can be cut at exact sample boundaries.
+    let mut src_samples: Vec<crate::mp4::Sample> = t.samples[k..=j].to_vec();
+    let ts = t.timescale as f64;
+    if let Some(first) = src_samples.first_mut() {
+        if first.count > 1 && first.dur % first.count == 0 && first.size % first.count == 0 {
+            let ud = (first.dur / first.count) as f64;
+            let us = first.size / first.count;
+            let skip = (((s - t.pt(first)) * ts / ud).floor().max(0.0) as u32).min(first.count - 1);
+            first.offset += (skip * us) as u64;
+            first.size -= skip * us;
+            first.dts += (skip as f64 * ud) as i64;
+            first.dur -= (skip as f64 * ud) as u32;
+            first.count -= skip;
+        }
+    }
+    if let Some(last) = src_samples.last_mut() {
+        if last.count > 1 && last.dur % last.count == 0 && last.size % last.count == 0 {
+            let ud = (last.dur / last.count) as f64;
+            let us = last.size / last.count;
+            let keep = (((e - t.pt(last)) * ts / ud).ceil().max(1.0) as u32).min(last.count);
+            last.size = keep * us;
+            last.dur = (keep as f64 * ud) as u32;
+            last.count = keep;
+        }
+    }
+    let base_dts = src_samples[0].dts;
     let mut samples = Vec::with_capacity(j - k + 1);
     let mut srcs = Vec::with_capacity(j - k + 1);
     let mut bytes = 0u64;
     let mut p0 = f64::MAX;
     let mut pend = f64::MIN;
-    for i in k..=j {
-        let smp = &t.samples[i];
+    for smp in &src_samples {
         let dts = scale(smp.dts - base_dts);
         let next = scale(smp.dts + smp.dur as i64 - base_dts);
         let pts = dts + scale(smp.cto as i64);

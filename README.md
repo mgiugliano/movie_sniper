@@ -1,0 +1,114 @@
+# Movie Sniper
+
+Trim, crop, mute, detach audio and change the speed of videos of any size,
+right in your browser. Nothing is uploaded and nothing needs to be installed.
+
+**Use it online:** https://mgiugliano.github.io/movie_sniper/
+
+## What it does
+
+- Opens MP4, MOV, M4V and M4A files of any size, including files of many
+  gigabytes. The file is read in small pieces on demand and is never loaded
+  into memory as a whole. A 4.4 GB file opens in about 0.1 s.
+- Shows a timeline with keyframe thumbnails and keyframe markers.
+- Trims the start and the end with frame accuracy. Use the handles on the
+  timeline, the **Set start** and **Set end** buttons, or type the times.
+- Crops each frame with a draggable box or exact numbers. Aspect presets are
+  Free, Original, 16:9, 9:16, 1:1 and 4:3.
+- Audio: keep it, mute it (remove the track), or detach it and save only the
+  soundtrack as `.m4a`.
+- Changes the speed from 0.25× to 4×. The audio keeps its pitch.
+- Lets you choose the output file name and shows full information about the
+  loaded file: container, codecs, resolution, rotation, frame rate, keyframes,
+  bitrates, color information, audio format and metadata tags.
+- Has a dark and a light theme.
+
+## Why it is fast
+
+Most edits need **no re-encoding**. Trimming, muting, detaching the audio and
+changing the speed of the video are done by rewriting the MP4 index and
+copying the compressed data as is. Copying is about as fast as the disk, and
+the quality is identical to the original.
+
+- Cuts are frame accurate even when they do not fall on a keyframe. The cut
+  starts at the previous keyframe, and an MP4 edit list hides the extra
+  frames, so playback starts exactly on the chosen frame.
+- Only two operations need re-encoding. **Crop** re-encodes the video, and a
+  **speed change** re-encodes the audio. Both use the hardware encoders and
+  decoders of the browser (WebCodecs). The panel tells you which path the
+  save will take: "Lossless fast copy", or what will be re-encoded.
+
+## How it is built
+
+| Part | Technology |
+| --- | --- |
+| MP4/MOV demuxer, muxer, cut planner | Rust compiled to WebAssembly (`core/`) |
+| Time stretching (WSOLA) and resampling | Rust compiled to WebAssembly (`core/src/dsp.rs`) |
+| Video and audio decoding and encoding | The browser's built-in WebCodecs |
+| User interface | Plain HTML, CSS and JavaScript (`web/`) |
+| Offline desktop launcher | Rust, standard library only (`launcher/`) |
+
+There are no runtime dependencies. In particular there is no ffmpeg. The
+WebAssembly core runs in a Web Worker and reads the file through
+`FileReaderSync`. The output is streamed to disk.
+
+## Saving
+
+- **Chrome and Edge:** a "Save as" dialog opens, and the file is written
+  straight to the chosen location as it is produced.
+- **Firefox and Safari:** the file is written to the browser's private
+  storage and then downloaded with the chosen name.
+
+## Running it offline
+
+You can use the hosted page, or the standalone launcher. The launcher is a
+single executable that contains the whole app. It serves the app on
+`127.0.0.1` and opens it in your browser (as an app window when Chrome or
+Edge is installed).
+
+```sh
+./build.sh                      # builds everything (needs Rust and wasm-pack)
+./target/release/movie-sniper   # starts the app
+```
+
+Options: `--port N` and `--no-open`.
+
+## Keyboard shortcuts
+
+| Key | Action |
+| --- | --- |
+| Space | Play or pause |
+| ← and → | Previous or next frame (with Shift: 10 frames) |
+| I and O | Set the start or the end at the current frame |
+| Home and End | Go to the start or the end of the selection |
+| C | Toggle crop |
+
+## Limitations
+
+- Input must be an ISO media file (MP4, MOV, M4V, M4A or 3GP). Matroska
+  (MKV, WebM), AVI and other containers are not supported yet.
+- Cropping needs a browser that can decode the source codec with WebCodecs.
+  HEVC decoding depends on the operating system and the hardware.
+- With a speed change, transients in the audio can shift by up to about
+  12 ms. This is inherent to time stretching and well below what is
+  noticeable as lip-sync error.
+- Encrypted (DRM) files cannot be processed.
+
+## Tests
+
+```sh
+cargo test -p msnip-core --release   # DSP unit tests
+sh tests/gen_media.sh                # test videos (needs ffmpeg, test only)
+python3 tests/check_copy.py          # lossless cuts, checked frame by frame
+cd tests && npm install && cd ..
+node tests/e2e.mjs                   # end-to-end tests in headless Chrome
+```
+
+The lossless tests check that every output frame is bit-identical to the
+source frame at the same time. The end-to-end tests check crop accuracy
+(PSNR against the cropped source), audio length, pitch and click timing, and
+that the browser output is byte-identical to the native output.
+
+## License
+
+MIT

@@ -215,7 +215,7 @@ impl Wsola {
             while !self.can_process() {
                 let z = self.n + self.delta;
                 for c in 0..self.ch {
-                    self.input[c].resize(self.input[c].len() + z, 0.0);
+                    let l = self.input[c].len(); self.input[c].resize(l + z, 0.0);
                 }
                 self.mono.resize(self.mono.len() + z, 0.0);
                 self.in_len += z;

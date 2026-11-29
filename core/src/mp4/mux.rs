@@ -179,7 +179,8 @@ pub fn build_moov(tracks: &[OutTrack], o: &MoovOpts) -> Vec<u8> {
     let mut tk_durs = vec![];
     for t in tracks {
         let empty = (t.edit_empty * mts).round().max(0.0) as u64;
-        let seg = (t.presented_seconds() * mts).round().max(0.0) as u64;
+        // Floor: rounding up could expose the first frame after the cut.
+        let seg = (t.presented_seconds() * mts + 1e-6).floor().max(0.0) as u64;
         tk_durs.push((empty, seg));
     }
     let movie_dur = tk_durs.iter().map(|(e, s)| e + s).max().unwrap_or(0);
@@ -245,7 +246,7 @@ pub fn build_moov(tracks: &[OutTrack], o: &MoovOpts) -> Vec<u8> {
         let big_e = seg > u32::MAX as u64 || empty > u32::MAX as u64 || t.edit_media_time > i32::MAX as i64;
         w.begin_full(b"elst", if big_e { 1 } else { 0 }, 0);
         w.u32(entries);
-        let mut put = |w: &mut Wr, d: u64, mt: i64| {
+        let put = |w: &mut Wr, d: u64, mt: i64| {
             if big_e {
                 w.u64(d);
                 w.i64(mt);
@@ -353,7 +354,7 @@ fn write_stbl(w: &mut Wr, t: &OutTrack, o: &MoovOpts) {
 
     // stts
     let mut stts: Vec<(u32, u32)> = vec![];
-    let mut push_run = |v: &mut Vec<(u32, u32)>, c: u32, d: u32| {
+    let push_run = |v: &mut Vec<(u32, u32)>, c: u32, d: u32| {
         if c == 0 {
             return;
         }

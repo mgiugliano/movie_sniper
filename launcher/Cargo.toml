@@ -2,6 +2,7 @@
 name = "movie-sniper"
 version = "1.0.0"
 edition = "2021"
-description = "Movie Sniper: self-contained launcher that serves the web app locally and opens it in the browser"
+description = "Movie Sniper: self-contained launcher that serves the embedded web app on 127.0.0.1 and opens it in the browser"
+build = "build.rs"
 
 [dependencies]

@@ -1,0 +1,7 @@
+{
+  "name": "movie-sniper-tests",
+  "private": true,
+  "type": "module",
+  "description": "End-to-end tests (dev only): drives the app in headless Chrome",
+  "devDependencies": { "puppeteer-core": "24.10.0" }
+}
