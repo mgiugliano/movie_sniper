@@ -36,8 +36,8 @@ self.onmessage = async (ev) => {
       case 'thumbs': return await makeThumbs(m);
       case 'frameAt': return await frameAt(m);
       case 'plan': return planOnly(m);
-      case 'export': cancelled = false; return await doExport(m);
-      case 'cancel': cancelled = true; return;
+      case 'export': cancelled = false; cancelSignal = makeCancelSignal(); return await doExport(m);
+      case 'cancel': cancelled = true; cancelSignal.fire(); return;
     }
   } catch (e) {
     post({ type: 'error', id: m.id, req: m.type, message: errMsg(e) });
@@ -290,10 +290,10 @@ class MemWriter {
 
 class Progress {
   constructor(id, weights) { this.id = id; this.w = weights; this.v = {}; this.last = 0; this.t0 = performance.now(); }
-  set(phase, frac, label) {
+  set(phase, frac, label, force = false) {
     this.v[phase] = Math.min(1, Math.max(0, frac));
     const now = performance.now();
-    if (now - this.last < 100 && frac < 1) return;
+    if (!force && now - this.last < 100 && frac < 1) return;
     this.last = now;
     let tot = 0, sum = 0;
     for (const k in this.w) { tot += this.w[k]; sum += this.w[k] * (this.v[k] || 0); }
@@ -302,6 +302,39 @@ class Progress {
 }
 
 function checkCancel() { if (cancelled) throw new Error('cancelled'); }
+
+// A promise that rejects when the user cancels; every long wait races with it
+// so a codec that never answers cannot block cancellation.
+function makeCancelSignal() {
+  let fire;
+  const promise = new Promise((_, reject) => { fire = () => reject(new Error('cancelled')); });
+  promise.catch(() => {});
+  return { promise, fire };
+}
+let cancelSignal = makeCancelSignal();
+function cancellable(p) { return Promise.race([p, cancelSignal.promise]); }
+function withTimeout(p, ms, what) {
+  let t;
+  return Promise.race([p, cancelSignal.promise, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(what + ' did not respond')), ms); })]).finally(() => clearTimeout(t));
+}
+
+// Waits while `busy()` is true, so the codec queues stay short. Never waits
+// forever: some encoders (seen in Safari) hold output until flush(), so if
+// nothing moves for `stallMs` we stop waiting and keep feeding.
+// Returns true if it gave up because nothing moved: the caller then stops
+// throttling on that encoder's queue for the rest of the job.
+async function backpressure(busy, progress, onTick, stallMs = 300) {
+  let last = progress(), since = performance.now();
+  while (busy()) {
+    checkCancel();
+    await sleep(1);
+    if (onTick) await onTick();
+    const v = progress();
+    if (v !== last) { last = v; since = performance.now(); }
+    else if (performance.now() - since > stallMs) return true;
+  }
+  return false;
+}
 
 // Executes queued write operations from the Rust export job.
 async function drainOps(job, writer, external, prog, copyTotal, copied) {
@@ -329,8 +362,32 @@ async function drainOps(job, writer, external, prog, copyTotal, copied) {
   }
 }
 
+// Test-only codec simulations (enabled by the ?test page hook):
+//  'hold': encoders keep all output until flush() and report a full queue,
+//          like some Safari versions; 'hang': encoder flush() never resolves.
+const RealAudioEncoder = self.AudioEncoder, RealVideoEncoder = self.VideoEncoder;
+function simulateCodecs(mode) {
+  if (!RealAudioEncoder) return;
+  const wrap = (Real) => class extends Real {
+    constructor(init) {
+      const held = [];
+      super({ output: (c, md) => (mode === 'hold' ? held.push([c, md]) : init.output(c, md)), error: init.error });
+      this._held = held; this._out = init.output;
+    }
+    get encodeQueueSize() { return mode === 'hold' ? 1000 : super.encodeQueueSize; }
+    async flush() {
+      if (mode === 'hang') return new Promise(() => {});
+      await super.flush();
+      for (const [c, md] of this._held.splice(0)) this._out(c, md);
+    }
+  };
+  self.AudioEncoder = mode ? wrap(RealAudioEncoder) : RealAudioEncoder;
+  self.VideoEncoder = mode ? wrap(RealVideoEncoder) : RealVideoEncoder;
+}
+
 async function doExport(m) {
   const settings = m.settings;
+  simulateCodecs(settings.simulate || null);
   const job = sess.export(JSON.stringify(settings));
   const summary = JSON.parse(job.summary_json());
   summary.quality = settings.quality in { high: 1, balanced: 1, small: 1 } ? settings.quality : 'high';
@@ -445,7 +502,7 @@ async function measureEncoderDelay(enc) {
   for (let c = 0; c < ch; c++) for (let i = 0; i < 24; i++) data[c * N + at + i] = 0.9;
   const ad = new AudioData({ format: 'f32-planar', sampleRate: sr, numberOfFrames: N, numberOfChannels: ch, timestamp: 0, data });
   e.encode(ad); ad.close();
-  await e.flush(); e.close();
+  try { await withTimeout(e.flush(), 5000, 'the audio encoder'); } finally { if (e.state !== 'closed') e.close(); }
   let delay = 0;
   try {
     const out = [];
@@ -454,13 +511,13 @@ async function measureEncoderDelay(enc) {
     if (cfg?.description) dc.description = cfg.description;
     d.configure(dc);
     for (const c of chunks) d.decode(new EncodedAudioChunk({ type: 'key', timestamp: c.ts, duration: c.dur, data: c.d }));
-    await d.flush(); d.close();
+    try { await withTimeout(d.flush(), 5000, 'the audio decoder'); } finally { if (d.state !== 'closed') d.close(); }
     let pos = 0, found = -1;
     for (const x of out) { const k = x.findIndex((v) => Math.abs(v) > 0.3); if (k >= 0) { found = pos + k; break; } pos += x.length; }
     if (found >= 0) delay = Math.max(0, found - at);
     // Allow for the small group delay of the codec filter bank.
     delay = Math.round(delay);
-  } catch { delay = 0; }
+  } catch (err) { if (cancelled) throw err; delay = 0; }
   delayCache.set(key, delay);
   return delay;
 }
@@ -473,16 +530,20 @@ async function encodeAudio(aj, job, summary, prog) {
   const s = summary.start, e = summary.end;
   const audioEnd = t.start + t.duration;
   const wantIn = Math.max(0, Math.round((Math.min(e, audioEnd) - s) * inSr));
-  const enc = await pickAudioEncoder(inCh, inSr);
+  prog.set('a' + aj.out, 0, 'Preparing the audio encoder', true);
+  const enc = await cancellable(pickAudioEncoder(inCh, inSr));
   const outCh = enc.numberOfChannels, outSr = enc.sampleRate;
   const resampler = outSr !== inSr ? new Resample(outCh, inSr, outSr) : null;
   // Opus: WebCodecs decoders apply the OpusHead pre-skip themselves, so the
   // calibration measures 0 and the pre-skip from the description is used.
+  prog.set('a' + aj.out, 0, 'Calibrating the audio encoder', true);
   const calibrated = enc.codec === 'opus' ? 0 : await measureEncoderDelay(enc);
   const outTotal = Math.round(Math.round(wantIn * outSr / inSr) / speed);
   const stretch = new Stretch(outCh, outSr, speed);
   let configured = false;
   let failure = null;
+  let audioOut = 0, audioDecoded = 0;
+  let encHolds = false; // encoder that only emits on flush (seen in Safari)
   const encoder = new AudioEncoder({
     output: (chunk, md) => {
       try {
@@ -493,6 +554,7 @@ async function encodeAudio(aj, job, summary, prog) {
           job.set_audio_config(aj.out, enc.codec, desc, outCh, outSr, enc.bitrate, mediaTime, outTotal / outSr);
           configured = true;
         }
+        audioOut++;
         const buf = new Uint8Array(chunk.byteLength);
         chunk.copyTo(buf);
         job.add_audio(aj.out, buf, chunk.timestamp, chunk.duration ?? 0);
@@ -547,13 +609,13 @@ async function encodeAudio(aj, job, summary, prog) {
       const planar = pcm_decode(bytes, aj.pcm.bits, aj.pcm.float, aj.pcm.big_endian, aj.pcm.signed, inCh);
       consume(planar, planar.length / inCh, meta[o]);
       if (failure) throw failure;
-      while (encoder.encodeQueueSize > 16) await sleep(1);
+      if (!encHolds && await backpressure(() => encoder.encodeQueueSize > 16, () => audioOut)) encHolds = true;
       prog.set('a' + aj.out, i / count, 'Re-encoding audio');
     }
   } else {
     const decoded = [];
     const dec = new AudioDecoder({
-      output: (ad) => { decoded.push(ad); },
+      output: (ad) => { audioDecoded++; decoded.push(ad); },
       error: (err) => { failure = err; },
     });
     dec.configure(audioDecoderConfig(aj.src));
@@ -575,12 +637,12 @@ async function encodeAudio(aj, job, summary, prog) {
       checkCancel();
       const o = i * 5;
       dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: Math.round(meta[o]), duration: Math.round(meta[o + 1]), data: sess.read_sample(aj.src, aj.first + i) }));
-      while (dec.decodeQueueSize > 32 || encoder.encodeQueueSize > 32) { await sleep(1); handle(); }
+      if (await backpressure(() => dec.decodeQueueSize > 32 || (!encHolds && encoder.encodeQueueSize > 32), () => audioOut + audioDecoded, () => handle())) encHolds = true;
       handle();
       if (failure) throw failure;
       prog.set('a' + aj.out, i / count, 'Re-encoding audio');
     }
-    await dec.flush();
+    await withTimeout(dec.flush(), 30000, 'the audio decoder');
     handle();
     dec.close();
   }
@@ -592,7 +654,8 @@ async function encodeAudio(aj, job, summary, prog) {
   if (resampler) { resampler.finish(); const p = resampler.take(); if (p.length) stretch.push(p, p.length / outCh); }
   stretch.finish();
   pushOut();
-  await encoder.flush();
+  prog.set('a' + aj.out, 0.99, 'Finishing the audio', true);
+  await withTimeout(encoder.flush(), 60000, 'the audio encoder');
   encoder.close();
   stretch.free(); resampler?.free();
   if (failure) throw failure;
@@ -631,7 +694,8 @@ async function encodeVideo(vj, job, summary, writer, prog) {
   const srcFps = vj.fps || 30;
   const outFps = outputFps(vj, speed);
   const bitrate = videoBitrate(vj, summary.quality, speed);
-  const cfg = await pickVideoEncoder(ow, oh, outFps, bitrate);
+  prog.set('video', 0, 'Preparing the video encoder', true);
+  const cfg = await cancellable(pickVideoEncoder(ow, oh, outFps, bitrate));
   // Downscaling runs on the GPU through a 2D canvas.
   const canvas = scaling ? new OffscreenCanvas(ow, oh) : null;
   const ctx = canvas ? canvas.getContext('2d', { alpha: false }) : null;
@@ -649,6 +713,7 @@ async function encodeVideo(vj, job, summary, writer, prog) {
           job.set_video_config(vj.out, md?.decoderConfig?.codec || cfg.codec, desc, ow, oh, pasp[0], pasp[1], summary.duration);
           configured = true;
         }
+        videoOut++;
         const buf = new Uint8Array(chunk.byteLength);
         chunk.copyTo(buf);
         outQ.push({ buf, ts: chunk.timestamp, dur: chunk.duration ?? Math.round(1e6 / outFps), key: chunk.type === 'key' });
@@ -667,7 +732,8 @@ async function encodeVideo(vj, job, summary, writer, prog) {
   // Handing GPU-backed frames straight to some hardware encoders silently
   // changes the video range (limited -> full) without signaling it.
   let chain = Promise.resolve();
-  let inFlight = 0;
+  let inFlight = 0, videoOut = 0, videoDecoded = 0;
+  let encHolds = false; // encoder that only emits on flush (seen in Safari)
   const encodeOne = async (frame) => {
     try {
       const pt = frame.timestamp / 1e6;
@@ -709,6 +775,7 @@ async function encodeVideo(vj, job, summary, writer, prog) {
   };
   const decoder = new VideoDecoder({
     output: (frame) => {
+      videoDecoded++;
       inFlight++;
       chain = chain.then(() => encodeOne(frame));
     },
@@ -731,19 +798,17 @@ async function encodeVideo(vj, job, summary, writer, prog) {
       checkCancel();
       if (failure) throw failure;
       decoder.decode(chunkFor(vj.src, i, meta, b));
-      while (decoder.decodeQueueSize > 6 || encoder.encodeQueueSize > 6 || inFlight > 6) {
-        await sleep(1);
-        if (failure) throw failure;
-        await flushOut();
-      }
+      if (await backpressure(() => !failure && (decoder.decodeQueueSize > 6 || (!encHolds && encoder.encodeQueueSize > 6) || inFlight > 6), () => videoOut + videoDecoded, flushOut)) encHolds = true;
+      if (failure) throw failure;
       await flushOut();
       prog.set('video', (i - vj.first) / total, 'Re-encoding video');
     }
   }
-  await decoder.flush();
+  prog.set('video', 0.99, 'Finishing the video', true);
+  await withTimeout(decoder.flush(), 60000, 'the video decoder');
   decoder.close();
-  await chain;
-  await encoder.flush();
+  await cancellable(chain);
+  await withTimeout(encoder.flush(), 120000, 'the video encoder');
   encoder.close();
   if (failure) throw failure;
   await flushOut();

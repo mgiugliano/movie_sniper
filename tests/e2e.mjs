@@ -329,6 +329,46 @@ await test('resolution menu offers only downscales', async () => {
   return p.resolutionOptions.join(',');
 });
 
+await test('encoders that hold output until flush (Safari-like)', async () => {
+  await page.evaluate(() => { window.__msnipTest.simulate = 'hold'; });
+  try {
+    const r = await exportCase('hold', 'h264_aac_faststart.mp4', { start: 2, end: 10, speed: 0.5, audio: 'keep', crop: { x: 100, y: 60, w: 960, h: 540 }, resolution: 360, quality: 'balanced' });
+    const p = probe(r.dest);
+    const v = p.streams.find((s) => s.codec_type === 'video'), a = p.streams.find((s) => s.codec_type === 'audio');
+    expect(v.width === 640 && v.height === 360, `dims ${v.width}x${v.height}`);
+    expect(a, 'audio missing');
+    expect(near(Number(p.format.duration), 16, 0.08), `duration ${p.format.duration}`);
+    const x = audioSamples(r.dest);
+    expect(near(x.length / 48000, 16, 0.01), `audio ${x.length / 48000}`);
+    return `${(r.seconds).toFixed(2)} s`;
+  } finally {
+    await page.evaluate(() => { window.__msnipTest.simulate = null; });
+  }
+});
+
+await test('cancel works even when an encoder never answers', async () => {
+  await load('h264_aac_faststart.mp4');
+  await page.evaluate(() => window.__msnipTest.set({ start: 0, end: 20, speed: 2, audio: 'keep', crop: { x: 0, y: 0, w: 640, h: 360 }, resolution: null, quality: 'high' }));
+  await page.evaluate(() => { window.__msnipTest.simulate = 'hang'; });
+  const c = await page.evaluate(() => window.__msnipTest.exportAndCancel(1500));
+  await page.evaluate(() => { window.__msnipTest.simulate = null; });
+  expect(c.outcome === 'cancelled', 'outcome ' + c.outcome);
+  expect(c.ms < 2500, `cancel took ${c.ms} ms`);
+  // The app must still work afterwards.
+  const r = await exportCase('aftercancel', 'h264_aac_faststart.mp4', { start: 3.3, end: 7.9, speed: 1, audio: 'keep', crop: null, resolution: null, quality: 'original' });
+  expect(fs.readFileSync(r.dest).equals(fs.readFileSync(path.join(outDir, 'e2e_copy.mp4'))), 'export after cancel differs');
+  return `cancelled in ${c.ms.toFixed(0)} ms; next export OK`;
+});
+
+await test('cancel during a normal re-encode stops promptly', async () => {
+  await load('h264_aac_faststart.mp4');
+  await page.evaluate(() => window.__msnipTest.set({ start: 0, end: 20, speed: 0.5, audio: 'keep', crop: null, resolution: 360, quality: 'high' }));
+  const c = await page.evaluate(() => window.__msnipTest.exportAndCancel(300));
+  expect(c.outcome === 'cancelled', 'outcome ' + c.outcome);
+  expect(c.ms < 1600, `cancel took ${c.ms} ms`);
+  return `cancelled in ${c.ms.toFixed(0)} ms`;
+});
+
 function onsets(x, sr) {
   const r = []; let last = -1e9;
   for (let i = 0; i < x.length; i++) if (Math.abs(x[i]) > 8000 && i - last > sr * 0.2) { r.push(i / sr); last = i; }

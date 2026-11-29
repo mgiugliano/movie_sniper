@@ -34,13 +34,18 @@ const S = {
 
 // ------------------------------------------------------------------ worker RPC
 // The single-file (offline) build provides the worker as a Blob URL.
-const worker = window.__MSNIP_WORKER_URL
-  ? new Worker(window.__MSNIP_WORKER_URL)
-  : new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+function spawnWorker() {
+  const w = window.__MSNIP_WORKER_URL
+    ? new Worker(window.__MSNIP_WORKER_URL)
+    : new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+  w.onmessage = onWorkerMessage;
+  w.onerror = (e) => { toast('Worker failed to start: ' + (e.message || 'unknown error'), true); };
+  return w;
+}
 let nextId = 1;
 const pending = new Map();
 const listeners = new Map();
-worker.onmessage = (ev) => {
+function onWorkerMessage(ev) {
   const m = ev.data;
   if (m.type === 'log') { console.warn('[worker] ' + m.text); return; }
   const l = listeners.get(m.id);
@@ -51,8 +56,19 @@ worker.onmessage = (ev) => {
   if (m.type === 'cancelled') { pending.delete(m.id); listeners.delete(m.id); p.reject(Object.assign(new Error('cancelled'), { cancelled: true })); return; }
   pending.delete(m.id); listeners.delete(m.id);
   p.resolve(m);
-};
-worker.onerror = (e) => { toast('Worker failed to start: ' + (e.message || 'unknown error'), true); };
+}
+let worker = spawnWorker();
+// Last resort for cancel: stop the worker outright and start a fresh one with
+// the same file (re-opening only reads the index, so it takes milliseconds).
+async function restartWorker() {
+  worker.terminate();
+  for (const [id, p] of pending) p.reject(Object.assign(new Error('cancelled'), { cancelled: true }));
+  pending.clear(); listeners.clear();
+  worker = spawnWorker();
+  if (S.file) {
+    try { await call('open', { file: S.file }); requestThumbs(); } catch (e) { toast('Could not reopen the file: ' + e.message, true); }
+  }
+}
 function call(type, payload = {}, onEvent, transfer) {
   const id = nextId++;
   if (onEvent) listeners.set(id, onEvent);
@@ -617,7 +633,9 @@ function settings() {
   const crop = S.cropOn && S.crop && S.audio !== 'only' ? S.crop : null;
   const quality = el.quality.value;
   const resolution = Number(el.resolution.value) || null;
-  return { start: S.inT, end: S.outT, speed: S.speed, audio: S.audio, crop, resolution, reencode: quality !== 'original', quality };
+  const st = { start: S.inT, end: S.outT, speed: S.speed, audio: S.audio, crop, resolution, reencode: quality !== 'original', quality };
+  if (window.__msnipTest?.simulate) st.simulate = window.__msnipTest.simulate;
+  return st;
 }
 let planTimer = 0, planSeq = 0;
 function schedulePlan() { clearTimeout(planTimer); planTimer = setTimeout(plan, 120); }
@@ -724,6 +742,7 @@ async function cleanupOpfs() {
 cleanupOpfs();
 
 let exportId = 0;
+let exportCallId = 0;
 const memBlobs = new Map(); // in-memory results (fallback when no file system is available)
 el.saveBtn.addEventListener('click', save);
 async function save() {
@@ -759,6 +778,7 @@ async function runExport(target, name) {
   el.progText.textContent = 'Starting…';
   if (!el.video.paused) el.video.pause();
   try {
+    exportCallId = nextId;
     const r = await call('export', { settings: settings(), target }, (m) => {
       if (m.type !== 'progress') return;
       el.progBar.style.width = (m.frac * 100).toFixed(1) + '%';
@@ -794,7 +814,13 @@ async function runExport(target, name) {
     setTimeout(() => { if (!S.exporting) el.progress.hidden = true; }, 1500);
   }
 }
-el.cancelBtn.addEventListener('click', () => worker.postMessage({ type: 'cancel' }));
+el.cancelBtn.addEventListener('click', () => {
+  if (!S.exporting) return;
+  el.progText.textContent = 'Cancelling…';
+  worker.postMessage({ type: 'cancel' });
+  const id = exportCallId;
+  setTimeout(() => { if (S.exporting && pending.has(id)) restartWorker(); }, 1500);
+});
 
 // ------------------------------------------------------------------ info panel
 function renderInfo() {
@@ -905,6 +931,16 @@ if (new URLSearchParams(location.search).has('test')) {
       const name = OPFS_PREFIX + Date.now() + '.' + S.ext;
       const r = await runExport({ kind: 'opfs', name }, outputName());
       return { name: r.target === 'memory' ? r.name : name, size: r.size, seconds: r.seconds, summary: r.summary, target: r.target };
+    },
+    // Starts an export, clicks Cancel after `afterMs`, resolves with the outcome.
+    async exportAndCancel(afterMs) {
+      const name = OPFS_PREFIX + Date.now() + '.' + S.ext;
+      const t0 = performance.now();
+      const run = runExport({ kind: 'opfs', name }, outputName()).then(() => 'finished', (e) => (e.cancelled ? 'cancelled' : 'error: ' + e.message));
+      await new Promise((r) => setTimeout(r, afterMs));
+      el.cancelBtn.click();
+      const outcome = await run;
+      return { outcome, ms: performance.now() - t0 - afterMs };
     },
     // Exercises the File System Access writer (the Chrome "Save as" path)
     // with an OPFS file handle.
