@@ -8,6 +8,8 @@
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
 <script>
+  // WebCodecs and the file APIs need a secure context: move plain-HTTP visits to HTTPS.
+  if (location.protocol === 'http:' && !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname)) location.replace('https:' + location.href.slice(5));
   // Apply the saved theme before first paint.
   try { const t = localStorage.getItem('msnip-theme'); if (t) document.documentElement.dataset.theme = t; } catch {}
 </script>

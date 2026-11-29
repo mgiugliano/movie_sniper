@@ -3,7 +3,7 @@
 Trim, crop, mute, detach audio and change the speed of videos of any size,
 right in your browser. Nothing is uploaded and nothing needs to be installed.
 
-**Use it online:** https://mgiugliano.github.io/movie_sniper/
+**Use it online:** https://blog.giugliano.info/movie_sniper/
 
 ## What it does
 
