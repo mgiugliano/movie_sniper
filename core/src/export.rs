@@ -27,6 +27,13 @@ pub struct Settings {
     /// Crop rectangle in display coordinates (after rotation), or None.
     #[serde(default)]
     pub crop: Option<Crop>,
+    /// Target length of the short side of the output picture (display pixels).
+    /// Only ever scales down. None keeps the resolution.
+    #[serde(default)]
+    pub resolution: Option<u32>,
+    /// Re-encode the video even without crop/scale (to compress it).
+    #[serde(default)]
+    pub reencode: bool,
 }
 
 fn one() -> f64 {
@@ -67,6 +74,9 @@ pub struct EncodeJob {
     pub sample_rate: f64,
     pub src_bitrate: f64,
     pub fps: f64,
+    /// Encoded (coded, pre-rotation) output size after optional scaling.
+    pub out_width: u32,
+    pub out_height: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -92,6 +102,10 @@ pub struct Summary {
     pub end: f64,
     pub speed: f64,
     pub notes: Vec<String>,
+    /// Output picture size as displayed (after rotation), if there is video.
+    pub out_display: Option<(u32, u32)>,
+    /// Approximate size of the file index (moov) and headers, in bytes.
+    pub index_bytes: u64,
 }
 
 /// Where a sample's bytes come from.
@@ -266,6 +280,8 @@ impl Export {
         let mut plans: Vec<TrackPlan> = vec![];
         let mut next_id = 1u32;
         let mut copy_bytes = 0u64;
+        let mut out_display: Option<(u32, u32)> = None;
+        let mut index_bytes: u64 = 4096;
 
         // ---------------------------------------------------------------- video
         if audio_mode != "only" {
@@ -292,10 +308,21 @@ impl Export {
                         !(c.x <= 0.5 && c.y <= 0.5 && (c.w - dw).abs() < 1.0 && (c.h - dh).abs() < 1.0)
                     });
                     let (k, j) = select_range(t, s, e, 0).ok_or_else(|| crate::bytes::Error("no video frames in the selected range".into()))?;
-                    if let Some(c) = crop {
+                    // Downscaling: factor applied to the (cropped) picture.
+                    let (vis_w, vis_h) = crop.map_or((dw, dh), |c| (c.w.min(dw), c.h.min(dh)));
+                    let short = vis_w.min(vis_h);
+                    let scale = match st.resolution {
+                        Some(r) if r >= 2 && (r as f64) < short - 0.5 => r as f64 / short,
+                        _ => 1.0,
+                    };
+                    let full = Crop { x: 0.0, y: 0.0, w: dw, h: dh };
+                    let encode = crop.is_some() || scale < 1.0 || st.reencode;
+                    index_bytes += (j - k + 1) as u64 * 12;
+                    if encode {
+                        let c = crop.unwrap_or(&full);
                         if t.codec.webcodecs.is_none() {
                             return err(format!(
-                                "cropping needs re-encoding, but this browser cannot decode {}",
+                                "cropping, resizing or compressing needs re-encoding, but this browser cannot decode {}",
                                 t.codec.name
                             ));
                         }
@@ -319,6 +346,8 @@ impl Export {
                         let y0 = even_floor(y.round()).min(t.codec.height.saturating_sub(2));
                         let w0 = even_floor(w.round()).max(2).min((t.codec.width - x0) & !1);
                         let h0 = even_floor(h.round()).max(2).min((t.codec.height - y0) & !1);
+                        let out_w = if scale < 1.0 { even_floor((w0 as f64 * scale).round()).max(2) } else { w0 };
+                        let out_h = if scale < 1.0 { even_floor((h0 as f64 * scale).round()).max(2) } else { h0 };
                         let dur_src = t.media_duration_sec().max(1e-6);
                         let fps = t.sample_count as f64 / dur_src;
                         let out = states.len();
@@ -340,10 +369,13 @@ impl Export {
                             sample_rate: 0.0,
                             src_bitrate: t.total_bytes as f64 * 8.0 / dur_src,
                             fps,
+                            out_width: out_w,
+                            out_height: out_h,
                         });
                         // Pre-rotation display size of the cropped output (keeps pixel aspect).
-                        let ow = w0 as f64 * pre_w / t.codec.width as f64;
-                        let oh = h0 as f64 * pre_h / t.codec.height as f64;
+                        let ow = out_w as f64 * pre_w / t.codec.width as f64;
+                        let oh = out_h as f64 * pre_h / t.codec.height as f64;
+                        out_display = Some(if rot == 90 || rot == 270 { (oh.round() as u32, ow.round() as u32) } else { (ow.round() as u32, oh.round() as u32) });
                         let mut matrix = t.matrix;
                         let fx = |v: f64| (v * 65536.0).round() as i32;
                         match rot {
@@ -386,6 +418,7 @@ impl Export {
                         let out = states.len();
                         let (tr, srcs, bytes) = copy_track(t, next_id, k, j, s, e, p, q);
                         copy_bytes += bytes;
+                        out_display = Some((dw.round() as u32, dh.round() as u32));
                         plans.push(TrackPlan { out, src: vi, kind: "video", action: Action::Copy, codec: t.codec.name.clone() });
                         states.push(OutState { sec_per_tick: 1.0 / tr.timescale as f64, track: tr, src: vi, action: Action::Copy, srcs, cursor: 0 });
                         next_id += 1;
@@ -408,6 +441,7 @@ impl Export {
                     notes.push(format!("audio track {} has no samples in the selected range", t.id));
                     continue;
                 };
+                index_bytes += if p == q { (j - k + 1) as u64 * 12 } else { ((e - s) / speed * 48000.0 / 1024.0) as u64 * 12 };
                 if p == q {
                     let out = states.len();
                     let (tr, srcs, bytes) = copy_track(t, next_id, k, j, s, e, p, q);
@@ -441,6 +475,8 @@ impl Export {
                         sample_rate: t.codec.sample_rate,
                         src_bitrate: t.total_bytes as f64 * 8.0 / t.media_duration_sec().max(1e-6),
                         fps: 0.0,
+                        out_width: 0,
+                        out_height: 0,
                     });
                     let tr = OutTrack {
                         id: next_id,
@@ -490,6 +526,8 @@ impl Export {
             end: e,
             speed,
             notes,
+            out_display,
+            index_bytes,
         };
         Ok(Export {
             container,

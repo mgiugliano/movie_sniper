@@ -1,4 +1,5 @@
 // Movie Sniper UI (main thread). All media work happens in worker.js.
+import { estimateSize, videoBitrate } from './policy.js';
 
 const $ = (id) => document.getElementById(id);
 const el = {
@@ -12,7 +13,8 @@ const el = {
   cropOn: $('cropOn'), cropControls: $('cropControls'), aspectSeg: $('aspectSeg'), cx: $('cx'), cy: $('cy'), cw: $('cw'), ch: $('ch'), resetCrop: $('resetCrop'),
   audioSeg: $('audioSeg'), audioHint: $('audioHint'),
   speed: $('speed'), speedOut: $('speedOut'), speedSeg: $('speedSeg'),
-  fileName: $('fileName'), extLabel: $('extLabel'), modeBadge: $('modeBadge'), modeText: $('modeText'), qualityRow: $('qualityRow'), quality: $('quality'),
+  fileName: $('fileName'), extLabel: $('extLabel'), modeBadge: $('modeBadge'), modeText: $('modeText'), quality: $('quality'), resolution: $('resolution'),
+  sizeVal: $('sizeVal'), sizeDelta: $('sizeDelta'),
   estimate: $('estimate'), planError: $('planError'),
   saveBtn: $('saveBtn'), saveLabel: $('saveLabel'), progress: $('progress'), progBar: $('progBar'), progText: $('progText'), cancelBtn: $('cancelBtn'),
   infoCard: $('infoCard'), infoBody: $('infoBody'), fileInput: $('fileInput'), openBtn: $('openBtn'), themeBtn: $('themeBtn'),
@@ -157,6 +159,8 @@ async function openFile(file) {
     S.baseName = (dot > 0 ? file.name.slice(0, dot) : file.name) + '_snip';
     S.userNamed = false;
     el.fileName.value = S.baseName;
+    el.resolution.value = '';
+    el.quality.value = 'original';
     el.fileLabel.textContent = `${file.name} · ${fmtBytes(file.size)}`;
     el.fileLabel.title = file.name;
     document.title = `${file.name} · Movie Sniper`;
@@ -468,6 +472,7 @@ function layoutCrop() {
 }
 function cropChanged() {
   layoutCrop();
+  updateResolutionOptions();
   for (const k of ['x', 'y', 'w', 'h']) { const inp = el['c' + k]; if (document.activeElement !== inp) inp.value = S.crop ? S.crop[k] : ''; }
   schedulePlan();
 }
@@ -607,11 +612,14 @@ function outputName() {
 // ------------------------------------------------------------------ planning
 function settings() {
   const crop = S.cropOn && S.crop && S.audio !== 'only' ? S.crop : null;
-  return { start: S.inT, end: S.outT, speed: S.speed, audio: S.audio, crop, quality: Number(el.quality.value) };
+  const quality = el.quality.value;
+  const resolution = Number(el.resolution.value) || null;
+  return { start: S.inT, end: S.outT, speed: S.speed, audio: S.audio, crop, resolution, reencode: quality !== 'original', quality };
 }
 let planTimer = 0, planSeq = 0;
 function schedulePlan() { clearTimeout(planTimer); planTimer = setTimeout(plan, 120); }
 el.quality.addEventListener('change', schedulePlan);
+el.resolution.addEventListener('change', schedulePlan);
 async function plan() {
   if (!S.file) return;
   const seq = ++planSeq;
@@ -632,12 +640,22 @@ async function plan() {
   }
   el.saveBtn.disabled = !S.planOk || S.exporting;
 }
+function fmtMB(b) {
+  const mb = b / 1e6;
+  const t = mb >= 100 ? mb.toFixed(0) : mb >= 10 ? mb.toFixed(1) : mb.toFixed(2);
+  return `${Number(t).toLocaleString(undefined, { maximumFractionDigits: 2 })} MB`;
+}
+function currentEstimate() {
+  if (!S.summary) return null;
+  const q = el.quality.value === 'original' ? 'high' : el.quality.value;
+  return estimateSize(S.summary, q);
+}
 function renderPlan() {
   const sm = S.summary;
   S.ext = sm.ext;
   el.extLabel.textContent = '.' + sm.ext;
   const enc = sm.tracks.filter((t) => t.action === 'encode');
-  const vEnc = enc.find((t) => t.kind === 'video');
+  const vJob = sm.jobs.find((j) => j.kind === 'video');
   const aEnc = enc.find((t) => t.kind === 'audio');
   if (!enc.length) {
     el.modeBadge.className = 'mode fast';
@@ -645,27 +663,51 @@ function renderPlan() {
   } else {
     el.modeBadge.className = 'mode slow';
     const parts = [];
-    if (vEnc) parts.push('re-encode video (crop)');
-    else if (sm.tracks.some((t) => t.kind === 'video')) parts.push('copy video losslessly');
+    if (vJob) {
+      const why = [];
+      if (S.cropOn && S.crop) why.push('crop');
+      if (vJob.out_width !== vJob.crop_w || vJob.out_height !== vJob.crop_h) why.push('resize');
+      if (el.quality.value !== 'original') why.push('compress');
+      parts.push(`re-encode video${why.length ? ' (' + why.join(', ') + ')' : ''}`);
+    } else if (sm.tracks.some((t) => t.kind === 'video')) parts.push('copy video losslessly');
     if (aEnc) parts.push('re-encode audio (speed)');
     const s = parts.join(', ');
     el.modeText.textContent = s.charAt(0).toUpperCase() + s.slice(1);
   }
-  el.qualityRow.hidden = !vEnc;
-  // Size estimate.
-  let est = sm.copy_bytes;
-  for (const j of sm.jobs) {
-    if (j.kind === 'audio') est += (Math.min(2, j.channels || 2) * 64000 + 32000) * sm.duration / 8;
-    if (j.kind === 'video') {
-      const area = (j.crop_w * j.crop_h) / (j.coded_width * j.coded_height);
-      const qf = Number(el.quality.value);
-      const outFps = sm.speed > 1 ? j.fps : j.fps * sm.speed;
-      est += Math.min(150e6, Math.max(500e3, 0.07 * j.crop_w * j.crop_h * outFps * qf, j.src_bitrate * area * qf)) * sm.duration / 8;
-    }
+  const est = currentEstimate();
+  el.sizeVal.textContent = (est.exact ? '' : '≈ ') + fmtMB(est.bytes);
+  const ratio = est.bytes / S.file.size;
+  const pct = Math.round((ratio - 1) * 100);
+  el.sizeDelta.className = 'size-delta ' + (pct < 0 ? 'down' : pct > 0 ? 'up' : '');
+  el.sizeDelta.innerHTML = `${pct > 0 ? '+' : pct < 0 ? '−' : '±'}${Math.abs(pct)}% vs. source<br><span class="dim">${esc(fmtMB(S.file.size))}</span>`;
+  const bits = [];
+  if (sm.out_display) bits.push(`${sm.out_display[0]}×${sm.out_display[1]}`);
+  bits.push(`length ${fmtTime(sm.duration)}`);
+  if (vJob) bits.push(`video ${(videoBitrate(vJob, el.quality.value === 'original' ? 'high' : el.quality.value, sm.speed) / 1e6).toFixed(1)} Mb/s`);
+  if (!est.exact) bits.push('re-encoded parts are estimates (±20%)');
+  el.estimate.textContent = bits.join(' · ') + (sm.notes.length ? ' · ' + sm.notes.join('; ') : '');
+}
+
+// Resolution choices: standard short-side sizes below the current picture.
+const RES_STEPS = [2160, 1440, 1080, 720, 540, 480, 360, 240];
+function updateResolutionOptions() {
+  const sel = el.resolution;
+  const prev = sel.value;
+  const w = S.cropOn && S.crop ? S.crop.w : S.dispW;
+  const h = S.cropOn && S.crop ? S.crop.h : S.dispH;
+  const short = Math.min(w, h);
+  const opts = [`<option value="">Original${w && h ? ` (${w}×${h})` : ''}</option>`];
+  for (const r of RES_STEPS) {
+    if (r >= short - 1) continue;
+    const f = r / short;
+    const ow = Math.max(2, Math.round((w * f) / 2) * 2), oh = Math.max(2, Math.round((h * f) / 2) * 2);
+    opts.push(`<option value="${r}">${r}p (${ow}×${oh})</option>`);
   }
-  const notes = sm.notes.length ? ' · ' + sm.notes.join('; ') : '';
-  el.estimate.textContent = `Output length ${fmtTime(sm.duration)} · about ${fmtBytes(est)}${notes}`;
-  // Trim may have been snapped to frame boundaries by the planner.
+  sel.innerHTML = opts.join('');
+  sel.value = [...sel.options].some((o) => o.value === prev) ? prev : '';
+  const noVideo = !S.file || S.vtrack == null || S.audio === 'only';
+  sel.disabled = noVideo;
+  el.quality.disabled = noVideo;
 }
 
 // ------------------------------------------------------------------ saving
@@ -843,9 +885,10 @@ if (new URLSearchParams(location.search).has('test')) {
       if (opts.speed !== undefined) setSpeed(opts.speed);
       if (opts.audio !== undefined) S.audio = opts.audio;
       if (opts.crop !== undefined) { S.cropOn = !!opts.crop; S.crop = opts.crop; }
-      if (opts.quality !== undefined) el.quality.value = String(opts.quality);
       syncControls();
-      return plan().then(() => ({ summary: S.summary, ok: S.planOk, error: el.planError.hidden ? null : el.planError.textContent }));
+      if (opts.quality !== undefined) el.quality.value = String(opts.quality);
+      if (opts.resolution !== undefined) el.resolution.value = opts.resolution ? String(opts.resolution) : '';
+      return plan().then(() => ({ summary: S.summary, ok: S.planOk, error: el.planError.hidden ? null : el.planError.textContent, estimate: currentEstimate(), resolutionOptions: [...el.resolution.options].map((o) => o.value) }));
     },
     async export() {
       const name = OPFS_PREFIX + Date.now() + '.' + S.ext;

@@ -26,6 +26,8 @@ fn main() {
                 speed: a.get(6).map(|s| s.parse().unwrap()).unwrap_or(1.0),
                 audio: a.get(7).cloned().unwrap_or_else(|| "keep".into()),
                 crop: None,
+                resolution: None,
+                reencode: false,
             };
             let mut ex = Export::new(&mv, &st).unwrap_or_else(|e| die(&e.0));
             if !ex.summary.jobs.is_empty() {

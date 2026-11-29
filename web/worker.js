@@ -3,6 +3,7 @@
 // re-encoding, and streams the output to disk.
 
 import init, { Session, Stretch, Resample, pcm_decode, opus_preskip } from './pkg/msnip_core.js';
+import { videoBitrate, audioBitrate, outputFps } from './policy.js';
 
 let file = null;
 let sess = null;
@@ -26,6 +27,7 @@ let thumbGen = 0; // latest thumbnail request; older runs stop early
 self.onmessage = async (ev) => {
   const m = ev.data;
   if (m.type === 'thumbs') thumbGen = m.gen;
+  if (m.type === 'open') thumbGen = -1; // stop thumbnail runs of the previous file
   try {
     await ready;
     switch (m.type) {
@@ -166,8 +168,9 @@ async function makeThumbs(m) {
     error: (e) => post({ type: 'log', text: 'thumbnail decoder error: ' + errMsg(e) }),
   });
   dec.configure(videoDecoderConfig(v));
+  const mySess = sess;
   for (const p of picks) {
-    if (m.gen !== thumbGen) break;
+    if (m.gen !== thumbGen || sess !== mySess) break;
     current = p;
     const meta = sess.sample_meta(v, p.idx, p.idx);
     try {
@@ -307,7 +310,7 @@ async function doExport(m) {
   const settings = m.settings;
   const job = sess.export(JSON.stringify(settings));
   const summary = JSON.parse(job.summary_json());
-  summary.quality = Number(settings.quality) || 0.75;
+  summary.quality = settings.quality in { high: 1, balanced: 1, small: 1 } ? settings.quality : 'high';
   let writer = m.target.kind === 'handle' ? new HandleWriter(m.target.handle) : new OpfsWriter(m.target.name);
   let target = m.target.kind, outName = m.target.name;
   const hasVideoJob = summary.jobs.some((j) => j.kind === 'video');
@@ -363,7 +366,7 @@ async function pickAudioEncoder(channels, sr) {
   const chOpts = channels > 2 ? [channels, 2] : [channels];
   const cands = [];
   for (const ch of chOpts) {
-    const br = Math.min(320000, Math.max(96000, 64000 * ch));
+    const br = audioBitrate(ch);
     if (sr === 44100 || sr === 48000) cands.push({ codec: 'mp4a.40.2', sampleRate: sr, numberOfChannels: ch, bitrate: br });
     cands.push({ codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: ch, bitrate: br });
     cands.push({ codec: 'opus', sampleRate: 48000, numberOfChannels: ch, bitrate: Math.min(256000, 48000 * ch + 32000) });
@@ -592,16 +595,17 @@ async function pickVideoEncoder(w, h, fps, bitrate) {
 async function encodeVideo(vj, job, summary, writer, prog) {
   const t = info.tracks[vj.src];
   const s = summary.start, e = summary.end, speed = summary.speed;
-  const w = vj.crop_w, h = vj.crop_h;
+  const w = vj.crop_w, h = vj.crop_h; // cropped region (coded pixels)
+  const ow = vj.out_width || w, oh = vj.out_height || h; // encoded size
+  const scaling = ow !== w || oh !== h;
   const srcFps = vj.fps || 30;
-  const outFps = speed > 1 ? srcFps : srcFps * speed;
-  const area = (w * h) / (vj.coded_width * vj.coded_height);
-  const qf = summary.quality ?? 1.0;
-  // Hardware encoders need more bits than the (usually software-encoded) source
-  // for the same quality, so scale the source's bits per pixel and add a floor.
-  const floor = 0.07 * w * h * outFps * qf;
-  const bitrate = Math.round(Math.min(150e6, Math.max(500e3, floor, vj.src_bitrate * area * qf * Math.min(2, Math.max(0.5, outFps / srcFps)))));
-  const cfg = await pickVideoEncoder(w, h, outFps, bitrate);
+  const outFps = outputFps(vj, speed);
+  const bitrate = videoBitrate(vj, summary.quality, speed);
+  const cfg = await pickVideoEncoder(ow, oh, outFps, bitrate);
+  // Downscaling runs on the GPU through a 2D canvas.
+  const canvas = scaling ? new OffscreenCanvas(ow, oh) : null;
+  const ctx = canvas ? canvas.getContext('2d', { alpha: false }) : null;
+  if (ctx) { ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high'; }
   const pasp = t.codec.pasp || [1, 1];
   let configured = false;
   let failure = null;
@@ -612,7 +616,7 @@ async function encodeVideo(vj, job, summary, writer, prog) {
         if (!configured) {
           const d = md?.decoderConfig?.description;
           const desc = d ? new Uint8Array(d instanceof ArrayBuffer ? d : d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength)) : undefined;
-          job.set_video_config(vj.out, md?.decoderConfig?.codec || cfg.codec, desc, w, h, pasp[0], pasp[1], summary.duration);
+          job.set_video_config(vj.out, md?.decoderConfig?.codec || cfg.codec, desc, ow, oh, pasp[0], pasp[1], summary.duration);
           configured = true;
         }
         const buf = new Uint8Array(chunk.byteLength);
@@ -650,7 +654,10 @@ async function encodeVideo(vj, job, summary, writer, prog) {
       const timestamp = Math.round(outT * 1e6);
       const duration = Math.round((speed > 1 ? 1 / outFps : dur / speed) * 1e6);
       let f2;
-      if (frame.format) {
+      if (scaling) {
+        ctx.drawImage(frame, rect.x, rect.y, rect.width, rect.height, 0, 0, ow, oh);
+        f2 = new VideoFrame(canvas, { timestamp, duration });
+      } else if (frame.format) {
         const buf = new Uint8Array(frame.allocationSize({ rect }));
         const layout = await frame.copyTo(buf, { rect });
         f2 = new VideoFrame(buf, {

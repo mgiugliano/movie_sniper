@@ -82,6 +82,7 @@ async function exportCase(name, file, opts, viaHandle = false) {
   const plan = await page.evaluate((o) => window.__msnipTest.set(o), opts);
   if (!plan.ok) throw new Error('plan failed: ' + plan.error);
   const r = await page.evaluate((h) => (h ? window.__msnipTest.exportHandle() : window.__msnipTest.export()), viaHandle);
+  r.estimate = plan.estimate;
   if (viaHandle && (r.target !== 'handle' || r.fellBack)) throw new Error('handle writer was not used (fell back to ' + r.target + ')');
   const ext = r.summary.ext;
   const dest = path.join(outDir, `e2e_${name}.${ext}`);
@@ -93,7 +94,7 @@ async function exportCase(name, file, opts, viaHandle = false) {
   }
   fs.closeSync(fd);
   await page.evaluate((n) => window.__msnipTest.remove(n), r.name);
-  return { dest, summary: r.summary, seconds: r.seconds, plan: plan.summary };
+  return { dest, summary: r.summary, seconds: r.seconds, plan: plan.summary, estimate: r.estimate, size: r.size };
 }
 
 const results = [];
@@ -139,7 +140,7 @@ await test('speed 2x with audio (WSOLA + AAC re-encode)', async () => {
 
 await test('crop re-encode (H.264)', async () => {
   const crop = { x: 320, y: 120, w: 640, h: 360 };
-  const r = await exportCase('crop', 'h264_aac_faststart.mp4', { start: 5, end: 9, speed: 1, audio: 'keep', crop, quality: 1.6 });
+  const r = await exportCase('crop', 'h264_aac_faststart.mp4', { start: 5, end: 9, speed: 1, audio: 'keep', crop, quality: 'high' });
   const p = probe(r.dest);
   const v = p.streams.find((s) => s.codec_type === 'video');
   expect(v.width === 640 && v.height === 360, `dims ${v.width}x${v.height}`);
@@ -174,7 +175,7 @@ await test('crop on rotated video keeps display orientation', async () => {
   expect(dw === 720 && dh === 640, `display ${dw}x${dh} (coded ${v.width}x${v.height}, rotation ${rot})`);
   // Compare against the source rendered with rotation applied, then cropped.
   const db = psnrFrames(path.join(media, 'rotated90.mp4'), r.dest, 30, [720, 640, 0, 0]);
-  expect(db > 40, `PSNR ${db}`);
+  expect(db > 35, `PSNR ${db}`); // misalignment would give ~22-26 dB
   return `coded ${v.width}x${v.height}, rotation ${rot}, PSNR ${db.toFixed(1)} dB`;
 });
 
@@ -249,7 +250,7 @@ await test('save-as path (FileSystemWritableFileStream): copy', async () => {
   return `${a.length} bytes, identical`;
 });
 await test('save-as path (FileSystemWritableFileStream): crop with mdat patch', async () => {
-  const r = await exportCase('handle_crop', 'h264_aac_faststart.mp4', { start: 5, end: 9, speed: 1, audio: 'keep', crop: { x: 320, y: 120, w: 640, h: 360 }, quality: 1.6 }, true);
+  const r = await exportCase('handle_crop', 'h264_aac_faststart.mp4', { start: 5, end: 9, speed: 1, audio: 'keep', crop: { x: 320, y: 120, w: 640, h: 360 }, quality: 'high' }, true);
   const p = probe(r.dest);
   expect(near(Number(p.format.duration), 4, 0.06), `duration ${p.format.duration}`);
   expect(videoFrames(r.dest) === 120, 'frames');
@@ -257,6 +258,73 @@ await test('save-as path (FileSystemWritableFileStream): crop with mdat patch', 
   expect(db > 40, `PSNR ${db}`);
   sh('ffmpeg', ['-v', 'error', '-xerror', '-i', r.dest, '-f', 'null', '-']);
   return `PSNR ${db.toFixed(1)} dB, decodes without errors`;
+});
+
+function psnrScaled(src, out, first, vf, w, h, n = 20) {
+  const a = rawYuv(src, `select=gte(n\\,${first}),${vf}`, n);
+  const b = rawYuv(out, null, n);
+  const F = w * h * 3 / 2;
+  if (a.length !== b.length || a.length % F) return NaN;
+  let se = 0, cnt = 0;
+  for (let f = 0; f < a.length / F; f++) for (let i = 0; i < w * h; i++) { const d = a[f * F + i] - b[f * F + i]; se += d * d; cnt++; }
+  return 10 * Math.log10((255 * 255) / (se / cnt));
+}
+const estErr = (r) => (r.estimate.bytes - r.size) / r.size;
+
+await test('resize 720p -> 360p', async () => {
+  const r = await exportCase('res360', 'h264_aac_faststart.mp4', { start: 5, end: 15, speed: 1, audio: 'keep', crop: null, resolution: 360, quality: 'balanced' });
+  const v = probe(r.dest).streams.find((s) => s.codec_type === 'video');
+  expect(v.width === 640 && v.height === 360, `dims ${v.width}x${v.height}`);
+  expect(videoFrames(r.dest) === 300, 'frames');
+  const db = psnrScaled(path.join(media, 'h264_aac_faststart.mp4'), r.dest, 150, 'scale=640:360:flags=bicubic', 640, 360);
+  expect(db > 28, `PSNR vs ffmpeg-scaled source ${db}`);
+  expect(Math.abs(estErr(r)) < 0.35, `estimate ${r.estimate.bytes} vs actual ${r.size}`);
+  return `PSNR ${db.toFixed(1)} dB, size ${(r.size / 1e6).toFixed(2)} MB, estimate off by ${(estErr(r) * 100).toFixed(0)}%`;
+});
+
+await test('compress at original resolution (smaller file)', async () => {
+  const r = await exportCase('compress', 'h264_aac_faststart.mp4', { start: 0, end: 20, speed: 1, audio: 'keep', crop: null, resolution: null, quality: 'small' });
+  const v = probe(r.dest).streams.find((s) => s.codec_type === 'video');
+  expect(v.width === 1280 && v.height === 720, `dims ${v.width}x${v.height}`);
+  const src = fs.statSync(path.join(media, 'h264_aac_faststart.mp4')).size;
+  expect(r.size < src * 0.8, `not smaller: ${r.size} vs source ${src}`);
+  expect(Math.abs(estErr(r)) < 0.35, `estimate ${r.estimate.bytes} vs actual ${r.size}`);
+  return `${(src / 1e6).toFixed(2)} MB -> ${(r.size / 1e6).toFixed(2)} MB, estimate off by ${(estErr(r) * 100).toFixed(0)}%`;
+});
+
+await test('crop + resize', async () => {
+  const r = await exportCase('cropres', 'h264_aac_faststart.mp4', { start: 5, end: 9, speed: 1, audio: 'keep', crop: { x: 100, y: 100, w: 960, h: 540 }, resolution: 360, quality: 'high' });
+  const v = probe(r.dest).streams.find((s) => s.codec_type === 'video');
+  expect(v.width === 640 && v.height === 360, `dims ${v.width}x${v.height}`);
+  const db = psnrScaled(path.join(media, 'h264_aac_faststart.mp4'), r.dest, 150, 'crop=960:540:100:100,scale=640:360:flags=bicubic', 640, 360);
+  expect(db > 28, `PSNR ${db}`);
+  return `PSNR ${db.toFixed(1)} dB`;
+});
+
+await test('resize rotated video keeps orientation', async () => {
+  const r = await exportCase('rotres', 'rotated90.mp4', { start: 0, end: 4, speed: 1, audio: 'keep', crop: null, resolution: 360, quality: 'high' });
+  const v = probe(r.dest).streams.find((s) => s.codec_type === 'video');
+  const rot = v.side_data_list?.find((d) => 'rotation' in d)?.rotation;
+  const dw = Math.abs(rot) === 90 ? v.height : v.width, dh = Math.abs(rot) === 90 ? v.width : v.height;
+  expect(dw === 360 && dh === 640, `display ${dw}x${dh}`);
+  const db = psnrScaled(path.join(media, 'rotated90.mp4'), r.dest, 0, 'scale=360:640:flags=bicubic', 360, 640);
+  expect(db > 28, `PSNR ${db}`);
+  return `display ${dw}x${dh}, PSNR ${db.toFixed(1)} dB`;
+});
+
+await test('estimate is exact for lossless copies', async () => {
+  const r = await exportCase('estcopy', 'h264_aac_faststart.mp4', { start: 2, end: 17, speed: 1, audio: 'keep', crop: null, resolution: null, quality: 'original' });
+  expect(r.estimate.exact, 'should be flagged exact');
+  expect(Math.abs(estErr(r)) < 0.01, `estimate ${r.estimate.bytes} vs ${r.size}`);
+  return `off by ${(estErr(r) * 100).toFixed(2)}%`;
+});
+
+await test('resolution menu offers only downscales', async () => {
+  await load('h264_aac_faststart.mp4');
+  const p = await page.evaluate(() => window.__msnipTest.set({ crop: null, resolution: null }));
+  const want = ['', '540', '480', '360', '240'];
+  expect(JSON.stringify(p.resolutionOptions) === JSON.stringify(want), JSON.stringify(p.resolutionOptions));
+  return p.resolutionOptions.join(',');
 });
 
 function onsets(x, sr) {

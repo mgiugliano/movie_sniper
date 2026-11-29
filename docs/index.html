@@ -146,16 +146,24 @@
       <label class="fname">File name
         <span class="fname-row"><input id="fileName" spellcheck="false" autocomplete="off"><span class="ext" id="extLabel">.mp4</span></span>
       </label>
-      <div class="mode" id="modeBadge"><span class="dot"></span><span id="modeText">Open a video to start</span></div>
-      <div class="quality" id="qualityRow" hidden>
-        <label>Quality
+      <div class="row2">
+        <label>Resolution
+          <select id="resolution"><option value="">Original</option></select>
+        </label>
+        <label>Compression
           <select id="quality">
-            <option value="1.6" selected>High</option>
-            <option value="1.0">Balanced</option>
-            <option value="0.6">Smaller file</option>
+            <option value="original" selected>Keep original</option>
+            <option value="high">High quality</option>
+            <option value="balanced">Balanced</option>
+            <option value="small">Smaller file</option>
           </select>
         </label>
       </div>
+      <div class="size-est" id="sizeBox">
+        <div><span class="size-label">Estimated size</span><span class="size-val mono" id="sizeVal">–</span></div>
+        <span class="size-delta" id="sizeDelta"></span>
+      </div>
+      <div class="mode" id="modeBadge"><span class="dot"></span><span id="modeText">Open a video to start</span></div>
       <p class="hint" id="estimate"></p>
       <p class="error" id="planError" hidden></p>
     </section>

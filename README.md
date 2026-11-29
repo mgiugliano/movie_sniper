@@ -18,6 +18,13 @@ right in your browser. Nothing is uploaded and nothing needs to be installed.
 - Audio: keep it, mute it (remove the track), or detach it and save only the
   soundtrack as `.m4a`.
 - Changes the speed from 0.25× to 4×. The audio keeps its pitch.
+- Makes the output smaller: lower the **resolution** (1080p, 720p, 540p,
+  480p, 360p or 240p, measured on the short side; only sizes below the
+  current picture are offered) and/or choose a **compression** level (High
+  quality, Balanced or Smaller file).
+- Shows the **estimated output size in MB** and the change versus the
+  source, updated live. It is exact for lossless copies; for re-encoded parts
+  it is computed from the encoder's target bitrate (typically within ±20%).
 - Lets you choose the output file name and shows full information about the
   loaded file: container, codecs, resolution, rotation, frame rate, keyframes,
   bitrates, color information, audio format and metadata tags.
@@ -33,8 +40,9 @@ the quality is identical to the original.
 - Cuts are frame accurate even when they do not fall on a keyframe. The cut
   starts at the previous keyframe, and an MP4 edit list hides the extra
   frames, so playback starts exactly on the chosen frame.
-- Only two operations need re-encoding. **Crop** re-encodes the video, and a
-  **speed change** re-encodes the audio. Both use the hardware encoders and
+- Only a few operations need re-encoding. **Crop**, **resize** and
+  **compression** re-encode the video, and a **speed change** re-encodes the
+  audio. Both use the hardware encoders and
   decoders of the browser (WebCodecs). The panel tells you which path the
   save will take: "Lossless fast copy", or what will be re-encoded.
 
