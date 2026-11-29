@@ -17,6 +17,7 @@ assert 'export { initSync, __wbg_init as default };' in core
 core = core.replace('export { initSync, __wbg_init as default };', 'const init = __wbg_init;')
 wasm_b64 = base64.b64encode((pkg / 'msnip_core_bg.wasm').read_bytes()).decode()
 policy = read(web / 'policy.js')
+overlay = read(web / 'overlay.js')
 
 def classic(js):
     # Module syntax -> classic script: Chrome refuses module workers from Blob
@@ -26,11 +27,11 @@ def classic(js):
 
 worker_src = '\n'.join([
     "self.__MSNIP_WASM = Uint8Array.from(atob('" + wasm_b64 + "'), (c) => c.charCodeAt(0));",
-    classic(core), classic(policy), classic(strip_imports(read(web / 'worker.js'))),
+    classic(core), classic(policy), classic(overlay), classic(strip_imports(read(web / 'worker.js'))),
 ])
 app_src = '\n'.join([
     "window.__MSNIP_WORKER_URL = URL.createObjectURL(new Blob([document.getElementById('msnip-worker').textContent], { type: 'text/javascript' }));",
-    policy, strip_imports(read(web / 'app.js')),
+    policy, overlay, strip_imports(read(web / 'app.js')),
 ])
 for name, src in (('worker', worker_src), ('app', app_src)):
     if re.search(r'</script', src, re.I):

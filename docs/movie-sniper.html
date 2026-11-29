@@ -340,6 +340,34 @@ input[type="range"]::-moz-range-thumb { width: 16px; height: 16px; border-radius
 }
 .size-delta .dim { font-weight: 500; }
 
+/* ---------- text overlays ---------- */
+.text-layer { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+.ov {
+  position: absolute; pointer-events: auto; cursor: move; white-space: pre; user-select: none;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; font-weight: 600;
+  line-height: 1.2; transform-origin: 0 0;
+}
+.ov.picked { outline: 2px dashed var(--sel); outline-offset: 2px; }
+.ov.inactive { opacity: 0.45; }
+.text-list { display: flex; flex-direction: column; gap: 10px; }
+.text-item { border: 1px solid var(--border); border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 8px; background: var(--surface-2); }
+.text-item.picked { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.text-item textarea {
+  font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--border);
+  border-radius: 8px; padding: 6px 9px; resize: vertical; min-height: 38px; width: 100%;
+}
+.text-item textarea:focus { border-color: var(--accent); outline: none; }
+.text-item .row { display: flex; gap: 6px; align-items: flex-end; }
+.text-item .row > label { flex: 1; min-width: 0; }
+.text-item input[type="color"] { padding: 2px; height: 34px; cursor: pointer; }
+.text-item .t-time { display: flex; gap: 4px; }
+.text-item .t-time input { flex: 1; }
+.text-item .t-time button { flex: none; height: 34px; padding: 0 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); font-size: 12px; font-weight: 600; color: var(--text-2); }
+.text-item .del { flex: none; height: 34px; width: 34px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--err); font-size: 16px; }
+#textCard[aria-disabled="true"] { opacity: 0.5; pointer-events: none; }
+.text-item .t-time input { font-size: 12px; padding: 0 6px; }
+.text-item .t-time button { padding: 0 6px; }
+
 </style>
 <script>
   // WebCodecs and the file APIs need a secure context: move plain-HTTP visits to HTTPS.
@@ -384,6 +412,7 @@ input[type="range"]::-moz-range-thumb { width: 16px; height: 16px; border-radius
           <i data-h="se"></i><i data-h="s"></i><i data-h="sw"></i><i data-h="w"></i>
         </div>
       </div>
+      <div class="text-layer" id="textLayer"></div>
       <div class="busy" id="busy" hidden><span class="spinner"></span><span id="busyText">Reading file…</span></div>
     </div>
 
@@ -473,6 +502,15 @@ input[type="range"]::-moz-range-thumb { width: 16px; height: 16px; border-radius
         <button type="button" data-s="2">2×</button>
         <button type="button" data-s="4">4×</button>
       </div>
+    </section>
+
+    <section class="card" id="textCard">
+      <div class="card-head">
+        <h2>Text</h2>
+        <button class="btn small" id="addText" type="button">+ Add text</button>
+      </div>
+      <div class="text-list" id="textList"></div>
+      <p class="hint" id="textHint">Add captions or labels. Drag them on the video to place them. Text is burned into the picture.</p>
     </section>
 
     <section class="card">
@@ -1418,9 +1456,83 @@ function estimateSize(summary, quality) {
   return { bytes, exact };
 }
 
+// Text overlays: one layout definition shared by the live preview (app.js)
+// and the renderer that burns text into the frames (worker.js).
+//
+// An overlay is { text, x, y, size, color, style, start, end } where x, y and
+// size are in display pixels of the source picture (after rotation, before
+// crop/resize) and start/end are source times in seconds.
+
+const OV = {
+  pad: 0.25, // padding around the text, in units of the font size
+  line: 1.2, // line height, in units of the font size
+  weight: 600,
+  family: 'system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif',
+  box: 'rgba(0, 0, 0, 0.6)',
+  shadow: 'rgba(0, 0, 0, 0.85)',
+  blur: 0.18, // shadow blur, in units of the font size
+};
+
+const OV_STYLES = { shadow: 'Shadow', box: 'Box', plain: 'Plain' };
+
+function overlayActive(o, t) {
+  return String(o.text).trim() !== '' && t + 1e-6 >= o.start && t < o.end - 1e-6;
+}
+
+/**
+ * Draws one overlay. The context transform must map display pixels to canvas
+ * pixels; `pxScale` is the length of one display pixel in canvas pixels
+ * (shadow blur is not affected by canvas transforms).
+ */
+function drawOverlay(ctx, o, pxScale) {
+  const size = o.size, p = size * OV.pad, L = size * OV.line;
+  const lines = String(o.text).split('\n');
+  ctx.save();
+  ctx.font = `${OV.weight} ${size}px ${OV.family}`;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  if (o.style === 'box') {
+    const w = Math.max(...lines.map((l) => ctx.measureText(l).width));
+    ctx.fillStyle = OV.box;
+    ctx.fillRect(o.x, o.y, w + 2 * p, lines.length * L + 2 * p);
+  }
+  if (o.style === 'shadow') {
+    ctx.shadowColor = OV.shadow;
+    ctx.shadowBlur = size * OV.blur * pxScale;
+  }
+  ctx.fillStyle = o.color;
+  lines.forEach((l, i) => ctx.fillText(l, o.x + p, o.y + p + i * L + L / 2));
+  ctx.restore();
+}
+
+/**
+ * Affine transform [a, b, c, d, e, f] (canvas setTransform order) from source
+ * display pixels to output (encoded) pixels, taking rotation, pixel aspect,
+ * crop and resize into account. Text drawn through it appears upright once the
+ * player applies the rotation stored in the file.
+ */
+function displayToOutput({ rotation, preW, preH, codedW, codedH, cropX, cropY, cropW, cropH, outW, outH }) {
+  const map = (x, y) => {
+    let u, v;
+    switch (((rotation % 360) + 360) % 360) {
+      case 90: u = y; v = preH - x; break;
+      case 180: u = preW - x; v = preH - y; break;
+      case 270: u = preW - y; v = x; break;
+      default: u = x; v = y;
+    }
+    const cx = (u * codedW) / preW, cy = (v * codedH) / preH;
+    return [((cx - cropX) * outW) / cropW, ((cy - cropY) * outH) / cropH];
+  };
+  const [e, f] = map(0, 0);
+  const [ax, ay] = map(1, 0);
+  const [cx, cy] = map(0, 1);
+  return [ax - e, ay - f, cx - e, cy - f, e, f];
+}
+
 // Movie Sniper worker: owns the Rust/WASM core, reads the file lazily with
 // FileReaderSync (never loading it whole), drives WebCodecs for thumbnails and
 // re-encoding, and streams the output to disk.
+
 
 
 
@@ -1810,6 +1922,7 @@ async function doExport(m) {
   const job = sess.export(JSON.stringify(settings));
   const summary = JSON.parse(job.summary_json());
   summary.quality = settings.quality in { high: 1, balanced: 1, small: 1 } ? settings.quality : 'high';
+  summary.overlays = (Array.isArray(settings.overlays) ? settings.overlays : []).filter((o) => String(o.text ?? '').trim() !== '');
   let writer = m.target.kind === 'handle' ? new HandleWriter(m.target.handle) : new OpfsWriter(m.target.name);
   let target = m.target.kind, outName = m.target.name;
   const hasVideoJob = summary.jobs.some((j) => j.kind === 'video');
@@ -2110,15 +2223,29 @@ async function encodeVideo(vj, job, summary, writer, prog) {
   const w = vj.crop_w, h = vj.crop_h; // cropped region (coded pixels)
   const ow = vj.out_width || w, oh = vj.out_height || h; // encoded size
   const scaling = ow !== w || oh !== h;
+  const overlays = summary.overlays || [];
+  // Resizing and text both go through a GPU canvas.
+  const useCanvas = scaling || overlays.length > 0;
   const srcFps = vj.fps || 30;
   const outFps = outputFps(vj, speed);
   const bitrate = videoBitrate(vj, summary.quality, speed);
   prog.set('video', 0, 'Preparing the video encoder', true);
   const cfg = await cancellable(pickVideoEncoder(ow, oh, outFps, bitrate));
   // Downscaling runs on the GPU through a 2D canvas.
-  const canvas = scaling ? new OffscreenCanvas(ow, oh) : null;
+  const canvas = useCanvas ? new OffscreenCanvas(ow, oh) : null;
   const ctx = canvas ? canvas.getContext('2d', { alpha: false }) : null;
   if (ctx) { ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high'; }
+  // Text is positioned in source display pixels; map them onto the encoded picture.
+  const srcT = info.tracks[vj.src];
+  const sideways = srcT.rotation === 90 || srcT.rotation === 270;
+  const textM = displayToOutput({
+    rotation: srcT.rotation,
+    preW: sideways ? srcT.display_height : srcT.display_width,
+    preH: sideways ? srcT.display_width : srcT.display_height,
+    codedW: vj.coded_width, codedH: vj.coded_height,
+    cropX: vj.crop_x, cropY: vj.crop_y, cropW: w, cropH: h, outW: ow, outH: oh,
+  });
+  const textScale = Math.hypot(textM[0], textM[1]);
   const pasp = t.codec.pasp || [1, 1];
   let configured = false;
   let failure = null;
@@ -2169,8 +2296,18 @@ async function encodeVideo(vj, job, summary, writer, prog) {
       const timestamp = Math.round(outT * 1e6);
       const duration = Math.round((speed > 1 ? 1 / outFps : dur / speed) * 1e6);
       let f2;
-      if (scaling) {
-        ctx.drawImage(frame, rect.x, rect.y, rect.width, rect.height, 0, 0, ow, oh);
+      if (useCanvas) {
+        // drawImage addresses the frame in its visible/display coordinates.
+        const kx = frame.displayWidth / (vr.width || frame.displayWidth);
+        const ky = frame.displayHeight / (vr.height || frame.displayHeight);
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.drawImage(frame, vj.crop_x * kx, vj.crop_y * ky, w * kx, h * ky, 0, 0, ow, oh);
+        const active = overlays.filter((o) => overlayActive(o, pt));
+        if (active.length) {
+          ctx.setTransform(...textM);
+          for (const o of active) drawOverlay(ctx, o, textScale);
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+        }
         f2 = new VideoFrame(canvas, { timestamp, duration });
       } else if (frame.format) {
         const buf = new Uint8Array(frame.allocationSize({ rect }));
@@ -2287,7 +2424,81 @@ export function estimateSize(summary, quality) {
   return { bytes, exact };
 }
 
+// Text overlays: one layout definition shared by the live preview (app.js)
+// and the renderer that burns text into the frames (worker.js).
+//
+// An overlay is { text, x, y, size, color, style, start, end } where x, y and
+// size are in display pixels of the source picture (after rotation, before
+// crop/resize) and start/end are source times in seconds.
+
+export const OV = {
+  pad: 0.25, // padding around the text, in units of the font size
+  line: 1.2, // line height, in units of the font size
+  weight: 600,
+  family: 'system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif',
+  box: 'rgba(0, 0, 0, 0.6)',
+  shadow: 'rgba(0, 0, 0, 0.85)',
+  blur: 0.18, // shadow blur, in units of the font size
+};
+
+export const OV_STYLES = { shadow: 'Shadow', box: 'Box', plain: 'Plain' };
+
+export function overlayActive(o, t) {
+  return String(o.text).trim() !== '' && t + 1e-6 >= o.start && t < o.end - 1e-6;
+}
+
+/**
+ * Draws one overlay. The context transform must map display pixels to canvas
+ * pixels; `pxScale` is the length of one display pixel in canvas pixels
+ * (shadow blur is not affected by canvas transforms).
+ */
+export function drawOverlay(ctx, o, pxScale) {
+  const size = o.size, p = size * OV.pad, L = size * OV.line;
+  const lines = String(o.text).split('\n');
+  ctx.save();
+  ctx.font = `${OV.weight} ${size}px ${OV.family}`;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  if (o.style === 'box') {
+    const w = Math.max(...lines.map((l) => ctx.measureText(l).width));
+    ctx.fillStyle = OV.box;
+    ctx.fillRect(o.x, o.y, w + 2 * p, lines.length * L + 2 * p);
+  }
+  if (o.style === 'shadow') {
+    ctx.shadowColor = OV.shadow;
+    ctx.shadowBlur = size * OV.blur * pxScale;
+  }
+  ctx.fillStyle = o.color;
+  lines.forEach((l, i) => ctx.fillText(l, o.x + p, o.y + p + i * L + L / 2));
+  ctx.restore();
+}
+
+/**
+ * Affine transform [a, b, c, d, e, f] (canvas setTransform order) from source
+ * display pixels to output (encoded) pixels, taking rotation, pixel aspect,
+ * crop and resize into account. Text drawn through it appears upright once the
+ * player applies the rotation stored in the file.
+ */
+export function displayToOutput({ rotation, preW, preH, codedW, codedH, cropX, cropY, cropW, cropH, outW, outH }) {
+  const map = (x, y) => {
+    let u, v;
+    switch (((rotation % 360) + 360) % 360) {
+      case 90: u = y; v = preH - x; break;
+      case 180: u = preW - x; v = preH - y; break;
+      case 270: u = preW - y; v = x; break;
+      default: u = x; v = y;
+    }
+    const cx = (u * codedW) / preW, cy = (v * codedH) / preH;
+    return [((cx - cropX) * outW) / cropW, ((cy - cropY) * outH) / cropH];
+  };
+  const [e, f] = map(0, 0);
+  const [ax, ay] = map(1, 0);
+  const [cx, cy] = map(0, 1);
+  return [ax - e, ay - f, cx - e, cy - f, e, f];
+}
+
 // Movie Sniper UI (main thread). All media work happens in worker.js.
+
 
 const $ = (id) => document.getElementById(id);
 const el = {
@@ -2307,6 +2518,7 @@ const el = {
   saveBtn: $('saveBtn'), saveLabel: $('saveLabel'), progress: $('progress'), progBar: $('progBar'), progText: $('progText'), cancelBtn: $('cancelBtn'),
   infoCard: $('infoCard'), infoBody: $('infoBody'), fileInput: $('fileInput'), openBtn: $('openBtn'), themeBtn: $('themeBtn'),
   fileLabel: $('fileLabel'), dropOverlay: $('dropOverlay'), toast: $('toast'),
+  textLayer: $('textLayer'), textList: $('textList'), addText: $('addText'), textCard: $('textCard'),
 };
 
 // ------------------------------------------------------------------ state
@@ -2318,6 +2530,7 @@ const S = {
   baseName: 'video', userNamed: false, ext: 'mp4',
   summary: null, planOk: false, exporting: false, fallback: false,
   thumbGen: 0, objectUrl: null,
+  overlays: [], selOv: null,
 };
 
 // ------------------------------------------------------------------ worker RPC
@@ -2461,6 +2674,7 @@ async function openFile(file) {
     S.dispH = vt ? Math.round(vt.display_height) : 0;
     S.inT = 0; S.outT = S.dur;
     S.cropOn = false; S.crop = null; S.aspect = 'free';
+    S.overlays = []; S.selOv = null;
     S.speed = 1; S.audio = r.info.tracks.some((t) => t.kind === 'video') ? 'keep' : 'only';
     const dot = file.name.lastIndexOf('.');
     S.baseName = (dot > 0 ? file.name.slice(0, dot) : file.name) + '_snip';
@@ -2473,6 +2687,7 @@ async function openFile(file) {
     document.title = `${file.name} · Movie Sniper`;
     setupPreview();
     syncControls();
+    renderTextList();
     renderInfo();
     requestThumbs();
     drawTicks();
@@ -2614,6 +2829,7 @@ el.resetTrim.addEventListener('click', () => { if (!S.file) return; S.inT = 0; S
 
 function updateTimeUI() {
   const t = now();
+  renderTextLayer();
   el.curTime.textContent = fmtTime(t);
   const i = frameIndexAt(t);
   el.frameNo.textContent = i >= 0 ? `frame ${i + 1} / ${S.frameTimes.length}` : '';
@@ -2767,6 +2983,7 @@ function normCrop(c) {
   return r;
 }
 function layoutCrop() {
+  renderTextLayer();
   const show = S.file && S.cropOn && S.dispW > 0 && S.audio !== 'only';
   el.cropLayer.hidden = !show;
   if (!show) return;
@@ -2856,6 +3073,151 @@ el.cropBox.addEventListener('pointerdown', (e) => {
   el.cropBox.addEventListener('pointercancel', up);
 });
 
+// ------------------------------------------------------------------ text overlays
+let ovSeq = 1;
+function newOverlay(extra = {}) {
+  const size = Math.max(12, Math.round(S.dispH * 0.06));
+  const n = S.overlays.length;
+  const y = clamp(Math.round(S.dispH * 0.8 - n * size * 1.9), 0, Math.max(0, S.dispH - size * 2));
+  return { id: ovSeq++, text: 'Text', x: Math.round(S.dispW * 0.05), y, size, color: '#ffffff', style: 'shadow', start: 0, end: S.dur, ...extra };
+}
+el.addText.addEventListener('click', () => {
+  if (!S.file || S.vtrack == null) return;
+  const o = newOverlay();
+  S.overlays.push(o);
+  S.selOv = o.id;
+  renderTextList(); renderTextLayer(); schedulePlan();
+  el.textList.querySelector(`[data-id="${o.id}"] textarea`)?.select();
+});
+const ovById = (id) => S.overlays.find((o) => o.id === Number(id));
+function renderTextList() {
+  el.textList.innerHTML = S.overlays.map((o, i) => `
+    <div class="text-item${o.id === S.selOv ? ' picked' : ''}" data-id="${o.id}">
+      <textarea rows="2" data-k="text" aria-label="Text ${i + 1}" spellcheck="false">${esc(o.text)}</textarea>
+      <div class="row">
+        <label>Size<input type="number" data-k="size" min="4" step="1" value="${o.size}"></label>
+        <label>Color<input type="color" data-k="color" value="${esc(o.color)}"></label>
+        <label>Style<select data-k="style">${Object.entries(OV_STYLES).map(([k, v]) => `<option value="${k}"${k === o.style ? ' selected' : ''}>${v}</option>`).join('')}</select></label>
+        <button class="del" type="button" data-act="del" title="Delete this text" aria-label="Delete text ${i + 1}">✕</button>
+      </div>
+      <div class="row">
+        <label>X<input type="number" data-k="x" step="1" value="${Math.round(o.x)}"></label>
+        <label>Y<input type="number" data-k="y" step="1" value="${Math.round(o.y)}"></label>
+      </div>
+      <div class="row">
+        <label>From<span class="t-time"><input class="mono" data-k="start" value="${fmtTime(o.start)}" spellcheck="false"><button type="button" data-act="startNow" title="Start at the current frame">now</button></span></label>
+        <label>To<span class="t-time"><input class="mono" data-k="end" value="${fmtTime(o.end)}" spellcheck="false"><button type="button" data-act="endNow" title="End after the current frame">now</button></span></label>
+      </div>
+    </div>`).join('');
+}
+function selectOverlay(id) {
+  if (S.selOv === id) return;
+  S.selOv = id;
+  for (const it of el.textList.children) it.classList.toggle('picked', Number(it.dataset.id) === id);
+  renderTextLayer();
+}
+el.textList.addEventListener('input', (e) => {
+  const it = e.target.closest('.text-item'); const o = it && ovById(it.dataset.id);
+  if (!o || e.target.dataset.k !== 'text') return;
+  const had = o.text.trim() !== '';
+  o.text = e.target.value;
+  renderTextLayer();
+  if (had !== (o.text.trim() !== '')) schedulePlan();
+});
+el.textList.addEventListener('change', (e) => {
+  const it = e.target.closest('.text-item'); const o = it && ovById(it.dataset.id);
+  const k = e.target.dataset.k;
+  if (!o || !k || k === 'text') return;
+  const v = e.target.value;
+  if (k === 'size') { const n = Number(v); if (n >= 4) o.size = Math.round(n); e.target.value = o.size; }
+  else if (k === 'x' || k === 'y') { const n = Number(v); if (isFinite(n)) o[k] = Math.round(n); e.target.value = o[k]; }
+  else if (k === 'color') o.color = v;
+  else if (k === 'style') o.style = v;
+  else if (k === 'start' || k === 'end') {
+    const t = parseTime(v);
+    if (isFinite(t)) {
+      if (k === 'start' && t < o.end) o.start = clamp(snapIn(t), 0, S.dur);
+      if (k === 'end' && t > o.start) o.end = clamp(snapOut(t), 0, S.dur);
+    }
+    e.target.value = fmtTime(o[k]);
+  }
+  renderTextLayer();
+});
+el.textList.addEventListener('click', (e) => {
+  const it = e.target.closest('.text-item'); const o = it && ovById(it.dataset.id);
+  if (!o) return;
+  selectOverlay(o.id);
+  const act = e.target.closest('button')?.dataset.act;
+  if (act === 'del') {
+    S.overlays = S.overlays.filter((x) => x !== o);
+    if (S.selOv === o.id) S.selOv = null;
+    renderTextList(); renderTextLayer(); schedulePlan();
+  } else if (act === 'startNow' || act === 'endNow') {
+    const i = frameIndexAt(now());
+    if (act === 'startNow') { const t = i >= 0 ? frameStart(i) : now(); if (t < o.end) o.start = t; }
+    else { const t = i >= 0 ? frameEnd(i) : now(); if (t > o.start) o.end = t; }
+    it.querySelector('[data-k="start"]').value = fmtTime(o.start);
+    it.querySelector('[data-k="end"]').value = fmtTime(o.end);
+    renderTextLayer();
+  }
+});
+el.textList.addEventListener('focusin', (e) => { const it = e.target.closest('.text-item'); if (it) selectOverlay(Number(it.dataset.id)); });
+
+// Live preview: same layout constants as the renderer (overlay.js).
+function renderTextLayer() {
+  const layer = el.textLayer;
+  if (!S.file || !S.dispW || S.audio === 'only' || el.video.hidden && el.fallback.hidden) { layer.replaceChildren(); return; }
+  const r = contentRect();
+  const t = now();
+  const keep = new Set();
+  for (const o of S.overlays) {
+    const active = overlayActive(o, t);
+    if (!o.text.trim() || (!active && o.id !== S.selOv)) continue;
+    keep.add(String(o.id));
+    let d = layer.querySelector(`[data-id="${o.id}"]`);
+    if (!d) {
+      d = document.createElement('div');
+      d.className = 'ov';
+      d.dataset.id = o.id;
+      d.addEventListener('pointerdown', ovDragStart);
+      layer.appendChild(d);
+    }
+    if (d.textContent !== o.text) d.textContent = o.text;
+    const fs = o.size * r.scale;
+    Object.assign(d.style, {
+      left: r.x + o.x * r.scale + 'px', top: r.y + o.y * r.scale + 'px',
+      fontSize: fs + 'px', padding: fs * OV.pad + 'px', color: o.color,
+      background: o.style === 'box' ? OV.box : 'transparent',
+      textShadow: o.style === 'shadow' ? `0 0 ${(fs * OV.blur) / 2}px ${OV.shadow}, 0 0 ${(fs * OV.blur) / 2}px ${OV.shadow}` : 'none',
+    });
+    d.classList.toggle('picked', o.id === S.selOv);
+    d.classList.toggle('inactive', !active);
+    d.title = active ? 'Drag to move' : `Shown from ${fmtTime(o.start)} to ${fmtTime(o.end)}`;
+  }
+  for (const d of [...layer.children]) if (!keep.has(d.dataset.id)) d.remove();
+}
+function ovDragStart(e) {
+  if (e.button !== 0) return;
+  e.preventDefault(); e.stopPropagation();
+  const d = e.currentTarget, o = ovById(d.dataset.id);
+  if (!o) return;
+  selectOverlay(o.id);
+  const r = contentRect();
+  const sx = e.clientX, sy = e.clientY, ox = o.x, oy = o.y;
+  d.setPointerCapture(e.pointerId);
+  const item = el.textList.querySelector(`[data-id="${o.id}"]`);
+  const move = (ev) => {
+    o.x = Math.round(clamp(ox + (ev.clientX - sx) / r.scale, -o.size, S.dispW - 4));
+    o.y = Math.round(clamp(oy + (ev.clientY - sy) / r.scale, -o.size, S.dispH - 4));
+    if (item) { item.querySelector('[data-k="x"]').value = o.x; item.querySelector('[data-k="y"]').value = o.y; }
+    renderTextLayer();
+  };
+  const up = () => { d.removeEventListener('pointermove', move); d.removeEventListener('pointerup', up); d.removeEventListener('pointercancel', up); };
+  d.addEventListener('pointermove', move);
+  d.addEventListener('pointerup', up);
+  d.addEventListener('pointercancel', up);
+}
+
 // ------------------------------------------------------------------ audio & speed
 const AUDIO_HINTS = {
   keep: 'Keeps the original audio.',
@@ -2893,6 +3255,7 @@ el.speedSeg.addEventListener('click', (e) => { const b = e.target.closest('butto
 function syncControls() {
   for (const b of el.audioSeg.children) b.classList.toggle('on', b.dataset.v === S.audio);
   el.audioHint.textContent = AUDIO_HINTS[S.audio];
+  el.textCard.setAttribute('aria-disabled', String(!S.file || S.vtrack == null || S.audio === 'only'));
   el.video.muted = S.audio === 'mute';
   el.cropOn.checked = S.cropOn;
   el.cropControls.setAttribute('aria-disabled', String(!S.cropOn));
@@ -2921,7 +3284,8 @@ function settings() {
   const crop = S.cropOn && S.crop && S.audio !== 'only' ? S.crop : null;
   const quality = el.quality.value;
   const resolution = Number(el.resolution.value) || null;
-  const st = { start: S.inT, end: S.outT, speed: S.speed, audio: S.audio, crop, resolution, reencode: quality !== 'original', quality };
+  const overlays = S.audio === 'only' ? [] : S.overlays.filter((o) => o.text.trim() !== '').map(({ id, ...o }) => o);
+  const st = { start: S.inT, end: S.outT, speed: S.speed, audio: S.audio, crop, resolution, reencode: quality !== 'original' || overlays.length > 0, quality, overlays };
   if (window.__msnipTest?.simulate) st.simulate = window.__msnipTest.simulate;
   return st;
 }
@@ -2977,6 +3341,7 @@ function renderPlan() {
       if (S.cropOn && S.crop) why.push('crop');
       if (vJob.out_width !== vJob.crop_w || vJob.out_height !== vJob.crop_h) why.push('resize');
       if (el.quality.value !== 'original') why.push('compress');
+      if (S.audio !== 'only' && S.overlays.some((o) => o.text.trim())) why.push('text');
       parts.push(`re-encode video${why.length ? ' (' + why.join(', ') + ')' : ''}`);
     } else if (sm.tracks.some((t) => t.kind === 'video')) parts.push('copy video losslessly');
     if (aEnc) parts.push('re-encode audio (speed)');
@@ -3211,6 +3576,7 @@ if (new URLSearchParams(location.search).has('test')) {
       if (opts.audio !== undefined) S.audio = opts.audio;
       if (opts.crop !== undefined) { S.cropOn = !!opts.crop; S.crop = opts.crop; }
       syncControls();
+      if (opts.overlays !== undefined) { S.overlays = opts.overlays.map((o) => newOverlay(o)); renderTextList(); renderTextLayer(); }
       if (opts.quality !== undefined) el.quality.value = String(opts.quality);
       if (opts.resolution !== undefined) el.resolution.value = opts.resolution ? String(opts.resolution) : '';
       return plan().then(() => ({ summary: S.summary, ok: S.planOk, error: el.planError.hidden ? null : el.planError.textContent, estimate: currentEstimate(), resolutionOptions: [...el.resolution.options].map((o) => o.value) }));

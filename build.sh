@@ -11,7 +11,7 @@ rustup target add wasm32-unknown-unknown >/dev/null 2>&1 || true
 command -v wasm-pack >/dev/null || { echo "wasm-pack is required to build (cargo install wasm-pack)"; exit 1; }
 wasm-pack build core --target web --release --out-dir pkg --no-typescript --no-pack
 mkdir -p docs/pkg
-cp -f web/index.html web/style.css web/app.js web/worker.js web/policy.js web/icon.svg docs/
+cp -f web/index.html web/style.css web/app.js web/worker.js web/policy.js web/overlay.js web/icon.svg docs/
 cp -f core/pkg/msnip_core.js core/pkg/msnip_core_bg.wasm docs/pkg/
 touch docs/.nojekyll
 python3 tools/bundle_single.py   # docs/movie-sniper.html: single-file offline copy

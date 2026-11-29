@@ -1,5 +1,6 @@
 // Movie Sniper UI (main thread). All media work happens in worker.js.
 import { estimateSize, videoBitrate } from './policy.js';
+import { OV, OV_STYLES, overlayActive } from './overlay.js';
 
 const $ = (id) => document.getElementById(id);
 const el = {
@@ -19,6 +20,7 @@ const el = {
   saveBtn: $('saveBtn'), saveLabel: $('saveLabel'), progress: $('progress'), progBar: $('progBar'), progText: $('progText'), cancelBtn: $('cancelBtn'),
   infoCard: $('infoCard'), infoBody: $('infoBody'), fileInput: $('fileInput'), openBtn: $('openBtn'), themeBtn: $('themeBtn'),
   fileLabel: $('fileLabel'), dropOverlay: $('dropOverlay'), toast: $('toast'),
+  textLayer: $('textLayer'), textList: $('textList'), addText: $('addText'), textCard: $('textCard'),
 };
 
 // ------------------------------------------------------------------ state
@@ -30,6 +32,7 @@ const S = {
   baseName: 'video', userNamed: false, ext: 'mp4',
   summary: null, planOk: false, exporting: false, fallback: false,
   thumbGen: 0, objectUrl: null,
+  overlays: [], selOv: null,
 };
 
 // ------------------------------------------------------------------ worker RPC
@@ -173,6 +176,7 @@ async function openFile(file) {
     S.dispH = vt ? Math.round(vt.display_height) : 0;
     S.inT = 0; S.outT = S.dur;
     S.cropOn = false; S.crop = null; S.aspect = 'free';
+    S.overlays = []; S.selOv = null;
     S.speed = 1; S.audio = r.info.tracks.some((t) => t.kind === 'video') ? 'keep' : 'only';
     const dot = file.name.lastIndexOf('.');
     S.baseName = (dot > 0 ? file.name.slice(0, dot) : file.name) + '_snip';
@@ -185,6 +189,7 @@ async function openFile(file) {
     document.title = `${file.name} · Movie Sniper`;
     setupPreview();
     syncControls();
+    renderTextList();
     renderInfo();
     requestThumbs();
     drawTicks();
@@ -326,6 +331,7 @@ el.resetTrim.addEventListener('click', () => { if (!S.file) return; S.inT = 0; S
 
 function updateTimeUI() {
   const t = now();
+  renderTextLayer();
   el.curTime.textContent = fmtTime(t);
   const i = frameIndexAt(t);
   el.frameNo.textContent = i >= 0 ? `frame ${i + 1} / ${S.frameTimes.length}` : '';
@@ -479,6 +485,7 @@ function normCrop(c) {
   return r;
 }
 function layoutCrop() {
+  renderTextLayer();
   const show = S.file && S.cropOn && S.dispW > 0 && S.audio !== 'only';
   el.cropLayer.hidden = !show;
   if (!show) return;
@@ -568,6 +575,151 @@ el.cropBox.addEventListener('pointerdown', (e) => {
   el.cropBox.addEventListener('pointercancel', up);
 });
 
+// ------------------------------------------------------------------ text overlays
+let ovSeq = 1;
+function newOverlay(extra = {}) {
+  const size = Math.max(12, Math.round(S.dispH * 0.06));
+  const n = S.overlays.length;
+  const y = clamp(Math.round(S.dispH * 0.8 - n * size * 1.9), 0, Math.max(0, S.dispH - size * 2));
+  return { id: ovSeq++, text: 'Text', x: Math.round(S.dispW * 0.05), y, size, color: '#ffffff', style: 'shadow', start: 0, end: S.dur, ...extra };
+}
+el.addText.addEventListener('click', () => {
+  if (!S.file || S.vtrack == null) return;
+  const o = newOverlay();
+  S.overlays.push(o);
+  S.selOv = o.id;
+  renderTextList(); renderTextLayer(); schedulePlan();
+  el.textList.querySelector(`[data-id="${o.id}"] textarea`)?.select();
+});
+const ovById = (id) => S.overlays.find((o) => o.id === Number(id));
+function renderTextList() {
+  el.textList.innerHTML = S.overlays.map((o, i) => `
+    <div class="text-item${o.id === S.selOv ? ' picked' : ''}" data-id="${o.id}">
+      <textarea rows="2" data-k="text" aria-label="Text ${i + 1}" spellcheck="false">${esc(o.text)}</textarea>
+      <div class="row">
+        <label>Size<input type="number" data-k="size" min="4" step="1" value="${o.size}"></label>
+        <label>Color<input type="color" data-k="color" value="${esc(o.color)}"></label>
+        <label>Style<select data-k="style">${Object.entries(OV_STYLES).map(([k, v]) => `<option value="${k}"${k === o.style ? ' selected' : ''}>${v}</option>`).join('')}</select></label>
+        <button class="del" type="button" data-act="del" title="Delete this text" aria-label="Delete text ${i + 1}">✕</button>
+      </div>
+      <div class="row">
+        <label>X<input type="number" data-k="x" step="1" value="${Math.round(o.x)}"></label>
+        <label>Y<input type="number" data-k="y" step="1" value="${Math.round(o.y)}"></label>
+      </div>
+      <div class="row">
+        <label>From<span class="t-time"><input class="mono" data-k="start" value="${fmtTime(o.start)}" spellcheck="false"><button type="button" data-act="startNow" title="Start at the current frame">now</button></span></label>
+        <label>To<span class="t-time"><input class="mono" data-k="end" value="${fmtTime(o.end)}" spellcheck="false"><button type="button" data-act="endNow" title="End after the current frame">now</button></span></label>
+      </div>
+    </div>`).join('');
+}
+function selectOverlay(id) {
+  if (S.selOv === id) return;
+  S.selOv = id;
+  for (const it of el.textList.children) it.classList.toggle('picked', Number(it.dataset.id) === id);
+  renderTextLayer();
+}
+el.textList.addEventListener('input', (e) => {
+  const it = e.target.closest('.text-item'); const o = it && ovById(it.dataset.id);
+  if (!o || e.target.dataset.k !== 'text') return;
+  const had = o.text.trim() !== '';
+  o.text = e.target.value;
+  renderTextLayer();
+  if (had !== (o.text.trim() !== '')) schedulePlan();
+});
+el.textList.addEventListener('change', (e) => {
+  const it = e.target.closest('.text-item'); const o = it && ovById(it.dataset.id);
+  const k = e.target.dataset.k;
+  if (!o || !k || k === 'text') return;
+  const v = e.target.value;
+  if (k === 'size') { const n = Number(v); if (n >= 4) o.size = Math.round(n); e.target.value = o.size; }
+  else if (k === 'x' || k === 'y') { const n = Number(v); if (isFinite(n)) o[k] = Math.round(n); e.target.value = o[k]; }
+  else if (k === 'color') o.color = v;
+  else if (k === 'style') o.style = v;
+  else if (k === 'start' || k === 'end') {
+    const t = parseTime(v);
+    if (isFinite(t)) {
+      if (k === 'start' && t < o.end) o.start = clamp(snapIn(t), 0, S.dur);
+      if (k === 'end' && t > o.start) o.end = clamp(snapOut(t), 0, S.dur);
+    }
+    e.target.value = fmtTime(o[k]);
+  }
+  renderTextLayer();
+});
+el.textList.addEventListener('click', (e) => {
+  const it = e.target.closest('.text-item'); const o = it && ovById(it.dataset.id);
+  if (!o) return;
+  selectOverlay(o.id);
+  const act = e.target.closest('button')?.dataset.act;
+  if (act === 'del') {
+    S.overlays = S.overlays.filter((x) => x !== o);
+    if (S.selOv === o.id) S.selOv = null;
+    renderTextList(); renderTextLayer(); schedulePlan();
+  } else if (act === 'startNow' || act === 'endNow') {
+    const i = frameIndexAt(now());
+    if (act === 'startNow') { const t = i >= 0 ? frameStart(i) : now(); if (t < o.end) o.start = t; }
+    else { const t = i >= 0 ? frameEnd(i) : now(); if (t > o.start) o.end = t; }
+    it.querySelector('[data-k="start"]').value = fmtTime(o.start);
+    it.querySelector('[data-k="end"]').value = fmtTime(o.end);
+    renderTextLayer();
+  }
+});
+el.textList.addEventListener('focusin', (e) => { const it = e.target.closest('.text-item'); if (it) selectOverlay(Number(it.dataset.id)); });
+
+// Live preview: same layout constants as the renderer (overlay.js).
+function renderTextLayer() {
+  const layer = el.textLayer;
+  if (!S.file || !S.dispW || S.audio === 'only' || el.video.hidden && el.fallback.hidden) { layer.replaceChildren(); return; }
+  const r = contentRect();
+  const t = now();
+  const keep = new Set();
+  for (const o of S.overlays) {
+    const active = overlayActive(o, t);
+    if (!o.text.trim() || (!active && o.id !== S.selOv)) continue;
+    keep.add(String(o.id));
+    let d = layer.querySelector(`[data-id="${o.id}"]`);
+    if (!d) {
+      d = document.createElement('div');
+      d.className = 'ov';
+      d.dataset.id = o.id;
+      d.addEventListener('pointerdown', ovDragStart);
+      layer.appendChild(d);
+    }
+    if (d.textContent !== o.text) d.textContent = o.text;
+    const fs = o.size * r.scale;
+    Object.assign(d.style, {
+      left: r.x + o.x * r.scale + 'px', top: r.y + o.y * r.scale + 'px',
+      fontSize: fs + 'px', padding: fs * OV.pad + 'px', color: o.color,
+      background: o.style === 'box' ? OV.box : 'transparent',
+      textShadow: o.style === 'shadow' ? `0 0 ${(fs * OV.blur) / 2}px ${OV.shadow}, 0 0 ${(fs * OV.blur) / 2}px ${OV.shadow}` : 'none',
+    });
+    d.classList.toggle('picked', o.id === S.selOv);
+    d.classList.toggle('inactive', !active);
+    d.title = active ? 'Drag to move' : `Shown from ${fmtTime(o.start)} to ${fmtTime(o.end)}`;
+  }
+  for (const d of [...layer.children]) if (!keep.has(d.dataset.id)) d.remove();
+}
+function ovDragStart(e) {
+  if (e.button !== 0) return;
+  e.preventDefault(); e.stopPropagation();
+  const d = e.currentTarget, o = ovById(d.dataset.id);
+  if (!o) return;
+  selectOverlay(o.id);
+  const r = contentRect();
+  const sx = e.clientX, sy = e.clientY, ox = o.x, oy = o.y;
+  d.setPointerCapture(e.pointerId);
+  const item = el.textList.querySelector(`[data-id="${o.id}"]`);
+  const move = (ev) => {
+    o.x = Math.round(clamp(ox + (ev.clientX - sx) / r.scale, -o.size, S.dispW - 4));
+    o.y = Math.round(clamp(oy + (ev.clientY - sy) / r.scale, -o.size, S.dispH - 4));
+    if (item) { item.querySelector('[data-k="x"]').value = o.x; item.querySelector('[data-k="y"]').value = o.y; }
+    renderTextLayer();
+  };
+  const up = () => { d.removeEventListener('pointermove', move); d.removeEventListener('pointerup', up); d.removeEventListener('pointercancel', up); };
+  d.addEventListener('pointermove', move);
+  d.addEventListener('pointerup', up);
+  d.addEventListener('pointercancel', up);
+}
+
 // ------------------------------------------------------------------ audio & speed
 const AUDIO_HINTS = {
   keep: 'Keeps the original audio.',
@@ -605,6 +757,7 @@ el.speedSeg.addEventListener('click', (e) => { const b = e.target.closest('butto
 function syncControls() {
   for (const b of el.audioSeg.children) b.classList.toggle('on', b.dataset.v === S.audio);
   el.audioHint.textContent = AUDIO_HINTS[S.audio];
+  el.textCard.setAttribute('aria-disabled', String(!S.file || S.vtrack == null || S.audio === 'only'));
   el.video.muted = S.audio === 'mute';
   el.cropOn.checked = S.cropOn;
   el.cropControls.setAttribute('aria-disabled', String(!S.cropOn));
@@ -633,7 +786,8 @@ function settings() {
   const crop = S.cropOn && S.crop && S.audio !== 'only' ? S.crop : null;
   const quality = el.quality.value;
   const resolution = Number(el.resolution.value) || null;
-  const st = { start: S.inT, end: S.outT, speed: S.speed, audio: S.audio, crop, resolution, reencode: quality !== 'original', quality };
+  const overlays = S.audio === 'only' ? [] : S.overlays.filter((o) => o.text.trim() !== '').map(({ id, ...o }) => o);
+  const st = { start: S.inT, end: S.outT, speed: S.speed, audio: S.audio, crop, resolution, reencode: quality !== 'original' || overlays.length > 0, quality, overlays };
   if (window.__msnipTest?.simulate) st.simulate = window.__msnipTest.simulate;
   return st;
 }
@@ -689,6 +843,7 @@ function renderPlan() {
       if (S.cropOn && S.crop) why.push('crop');
       if (vJob.out_width !== vJob.crop_w || vJob.out_height !== vJob.crop_h) why.push('resize');
       if (el.quality.value !== 'original') why.push('compress');
+      if (S.audio !== 'only' && S.overlays.some((o) => o.text.trim())) why.push('text');
       parts.push(`re-encode video${why.length ? ' (' + why.join(', ') + ')' : ''}`);
     } else if (sm.tracks.some((t) => t.kind === 'video')) parts.push('copy video losslessly');
     if (aEnc) parts.push('re-encode audio (speed)');
@@ -923,6 +1078,7 @@ if (new URLSearchParams(location.search).has('test')) {
       if (opts.audio !== undefined) S.audio = opts.audio;
       if (opts.crop !== undefined) { S.cropOn = !!opts.crop; S.crop = opts.crop; }
       syncControls();
+      if (opts.overlays !== undefined) { S.overlays = opts.overlays.map((o) => newOverlay(o)); renderTextList(); renderTextLayer(); }
       if (opts.quality !== undefined) el.quality.value = String(opts.quality);
       if (opts.resolution !== undefined) el.resolution.value = opts.resolution ? String(opts.resolution) : '';
       return plan().then(() => ({ summary: S.summary, ok: S.planOk, error: el.planError.hidden ? null : el.planError.textContent, estimate: currentEstimate(), resolutionOptions: [...el.resolution.options].map((o) => o.value) }));

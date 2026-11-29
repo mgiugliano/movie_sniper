@@ -369,6 +369,73 @@ await test('cancel during a normal re-encode stops promptly', async () => {
   return `cancelled in ${c.ms.toFixed(0)} ms`;
 });
 
+// Mean absolute Y difference per frame inside a rectangle [x0, y0, x1, y1]
+// (display coordinates; ffmpeg applies the rotation to both files).
+function regionDiff(a, b, w, h, [x0, y0, x1, y1], n) {
+  const A = rawYuv(a, null, n), B = rawYuv(b, null, n);
+  const F = w * h * 3 / 2;
+  expect(A.length === B.length && A.length === F * n, `frame data ${A.length} vs ${B.length} (expected ${F * n})`);
+  const out = [];
+  for (let f = 0; f < n; f++) {
+    let sum = 0, cnt = 0;
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { sum += Math.abs(A[f * F + y * w + x] - B[f * F + y * w + x]); cnt++; }
+    out.push(sum / cnt);
+  }
+  return out;
+}
+const mean = (v) => v.reduce((a, b) => a + b, 0) / v.length;
+const BOX = { text: 'MOVIE SNIPER', style: 'box', color: '#ffffff', start: 0, end: 999 };
+
+await test('text overlay is burned in at the chosen spot', async () => {
+  const base = { start: 5, end: 7, speed: 1, audio: 'keep', crop: null, resolution: null, quality: 'high' };
+  const a = await exportCase('txt_on', 'h264_aac_faststart.mp4', { ...base, overlays: [{ ...BOX, x: 100, y: 100, size: 60 }, { ...BOX, text: 'second', x: 900, y: 550, size: 40 }] });
+  const b = await exportCase('txt_off', 'h264_aac_faststart.mp4', { ...base, overlays: [] });
+  expect(a.summary.jobs.some((j) => j.kind === 'video'), 'text must force a re-encode');
+  const inside = mean(regionDiff(a.dest, b.dest, 1280, 720, [110, 110, 300, 160], 10));
+  const inside2 = mean(regionDiff(a.dest, b.dest, 1280, 720, [905, 555, 1000, 590], 10));
+  const outside = mean(regionDiff(a.dest, b.dest, 1280, 720, [400, 250, 850, 500], 10));
+  expect(inside > 25 && inside2 > 25, `text not found: ${inside.toFixed(1)}, ${inside2.toFixed(1)}`);
+  expect(outside < 3, `picture changed away from the text: ${outside.toFixed(2)}`);
+  return `diff inside ${inside.toFixed(0)}/${inside2.toFixed(0)}, outside ${outside.toFixed(2)}`;
+});
+
+await test('text overlay respects its time range', async () => {
+  const base = { start: 5, end: 8, speed: 1, audio: 'keep', crop: null, resolution: null, quality: 'high' };
+  const a = await exportCase('txt_time', 'h264_aac_faststart.mp4', { ...base, overlays: [{ ...BOX, x: 100, y: 100, size: 60, start: 6, end: 6.5 }] });
+  const b = await exportCase('txt_time_off', 'h264_aac_faststart.mp4', { ...base, overlays: [] });
+  const d = regionDiff(a.dest, b.dest, 1280, 720, [110, 110, 300, 160], 90);
+  const on = d.map((v, i) => (v > 20 ? i : -1)).filter((i) => i >= 0);
+  // Source 6.0 s .. 6.5 s = output frames 30 .. 44 at 30 fps.
+  expect(on.length === 15 && on[0] === 30 && on[14] === 44, `text on frames ${on.join(',')}`);
+  return 'visible on output frames 30-44 only';
+});
+
+await test('text overlay on rotated video is placed and upright', async () => {
+  const base = { start: 0, end: 1, speed: 1, audio: 'keep', crop: null, resolution: null, quality: 'high' };
+  // Display is 720x1280 (portrait). Box at the top-left of the displayed picture.
+  const a = await exportCase('txt_rot', 'rotated90.mp4', { ...base, overlays: [{ ...BOX, text: 'WIDE TEXT', x: 40, y: 60, size: 70 }] });
+  const b = await exportCase('txt_rot_off', 'rotated90.mp4', { ...base, overlays: [] });
+  const tl = mean(regionDiff(a.dest, b.dest, 720, 1280, [50, 70, 300, 130], 5));
+  const br = mean(regionDiff(a.dest, b.dest, 720, 1280, [450, 1100, 700, 1250], 5));
+  // Upright text is wider than tall: a tall strip below the box must be unchanged.
+  const below = mean(regionDiff(a.dest, b.dest, 720, 1280, [50, 200, 110, 500], 5));
+  expect(tl > 25, `text not at the top-left: ${tl.toFixed(1)}`);
+  // Two separate re-encodes differ slightly (encoder noise ~1-4); text gives ~70.
+  expect(br < 6 && below < 6, `text found elsewhere: ${br.toFixed(1)} / ${below.toFixed(1)}`);
+  return `top-left ${tl.toFixed(0)}, elsewhere ${br.toFixed(2)}/${below.toFixed(2)}`;
+});
+
+await test('text overlay with crop and resize follows the transform', async () => {
+  const base = { start: 5, end: 6, speed: 1, audio: 'keep', crop: { x: 200, y: 100, w: 800, h: 450 }, resolution: 360, quality: 'high' };
+  const a = await exportCase('txt_cr', 'h264_aac_faststart.mp4', { ...base, overlays: [{ ...BOX, x: 250, y: 150, size: 50 }] });
+  const b = await exportCase('txt_cr_off', 'h264_aac_faststart.mp4', { ...base, overlays: [] });
+  // Display (250,150) -> output ((250-200)*0.8, (150-100)*0.8) = (40, 40).
+  const at = mean(regionDiff(a.dest, b.dest, 640, 360, [46, 46, 200, 80], 5));
+  const away = mean(regionDiff(a.dest, b.dest, 640, 360, [300, 200, 600, 340], 5));
+  expect(at > 25 && away < 3, `at ${at.toFixed(1)}, away ${away.toFixed(1)}`);
+  return `at ${at.toFixed(0)}, away ${away.toFixed(2)}`;
+});
+
 function onsets(x, sr) {
   const r = []; let last = -1e9;
   for (let i = 0; i < x.length; i++) if (Math.abs(x[i]) > 8000 && i - last > sr * 0.2) { r.push(i / sr); last = i; }

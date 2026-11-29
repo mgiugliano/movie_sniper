@@ -50,6 +50,7 @@
           <i data-h="se"></i><i data-h="s"></i><i data-h="sw"></i><i data-h="w"></i>
         </div>
       </div>
+      <div class="text-layer" id="textLayer"></div>
       <div class="busy" id="busy" hidden><span class="spinner"></span><span id="busyText">Reading file…</span></div>
     </div>
 
@@ -139,6 +140,15 @@
         <button type="button" data-s="2">2×</button>
         <button type="button" data-s="4">4×</button>
       </div>
+    </section>
+
+    <section class="card" id="textCard">
+      <div class="card-head">
+        <h2>Text</h2>
+        <button class="btn small" id="addText" type="button">+ Add text</button>
+      </div>
+      <div class="text-list" id="textList"></div>
+      <p class="hint" id="textHint">Add captions or labels. Drag them on the video to place them. Text is burned into the picture.</p>
     </section>
 
     <section class="card">

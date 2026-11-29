@@ -4,6 +4,7 @@
 
 import init, { Session, Stretch, Resample, pcm_decode, opus_preskip } from './pkg/msnip_core.js';
 import { videoBitrate, audioBitrate, outputFps } from './policy.js';
+import { drawOverlay, displayToOutput, overlayActive } from './overlay.js';
 
 let file = null;
 let sess = null;
@@ -391,6 +392,7 @@ async function doExport(m) {
   const job = sess.export(JSON.stringify(settings));
   const summary = JSON.parse(job.summary_json());
   summary.quality = settings.quality in { high: 1, balanced: 1, small: 1 } ? settings.quality : 'high';
+  summary.overlays = (Array.isArray(settings.overlays) ? settings.overlays : []).filter((o) => String(o.text ?? '').trim() !== '');
   let writer = m.target.kind === 'handle' ? new HandleWriter(m.target.handle) : new OpfsWriter(m.target.name);
   let target = m.target.kind, outName = m.target.name;
   const hasVideoJob = summary.jobs.some((j) => j.kind === 'video');
@@ -691,15 +693,29 @@ async function encodeVideo(vj, job, summary, writer, prog) {
   const w = vj.crop_w, h = vj.crop_h; // cropped region (coded pixels)
   const ow = vj.out_width || w, oh = vj.out_height || h; // encoded size
   const scaling = ow !== w || oh !== h;
+  const overlays = summary.overlays || [];
+  // Resizing and text both go through a GPU canvas.
+  const useCanvas = scaling || overlays.length > 0;
   const srcFps = vj.fps || 30;
   const outFps = outputFps(vj, speed);
   const bitrate = videoBitrate(vj, summary.quality, speed);
   prog.set('video', 0, 'Preparing the video encoder', true);
   const cfg = await cancellable(pickVideoEncoder(ow, oh, outFps, bitrate));
   // Downscaling runs on the GPU through a 2D canvas.
-  const canvas = scaling ? new OffscreenCanvas(ow, oh) : null;
+  const canvas = useCanvas ? new OffscreenCanvas(ow, oh) : null;
   const ctx = canvas ? canvas.getContext('2d', { alpha: false }) : null;
   if (ctx) { ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high'; }
+  // Text is positioned in source display pixels; map them onto the encoded picture.
+  const srcT = info.tracks[vj.src];
+  const sideways = srcT.rotation === 90 || srcT.rotation === 270;
+  const textM = displayToOutput({
+    rotation: srcT.rotation,
+    preW: sideways ? srcT.display_height : srcT.display_width,
+    preH: sideways ? srcT.display_width : srcT.display_height,
+    codedW: vj.coded_width, codedH: vj.coded_height,
+    cropX: vj.crop_x, cropY: vj.crop_y, cropW: w, cropH: h, outW: ow, outH: oh,
+  });
+  const textScale = Math.hypot(textM[0], textM[1]);
   const pasp = t.codec.pasp || [1, 1];
   let configured = false;
   let failure = null;
@@ -750,8 +766,18 @@ async function encodeVideo(vj, job, summary, writer, prog) {
       const timestamp = Math.round(outT * 1e6);
       const duration = Math.round((speed > 1 ? 1 / outFps : dur / speed) * 1e6);
       let f2;
-      if (scaling) {
-        ctx.drawImage(frame, rect.x, rect.y, rect.width, rect.height, 0, 0, ow, oh);
+      if (useCanvas) {
+        // drawImage addresses the frame in its visible/display coordinates.
+        const kx = frame.displayWidth / (vr.width || frame.displayWidth);
+        const ky = frame.displayHeight / (vr.height || frame.displayHeight);
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.drawImage(frame, vj.crop_x * kx, vj.crop_y * ky, w * kx, h * ky, 0, 0, ow, oh);
+        const active = overlays.filter((o) => overlayActive(o, pt));
+        if (active.length) {
+          ctx.setTransform(...textM);
+          for (const o of active) drawOverlay(ctx, o, textScale);
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+        }
         f2 = new VideoFrame(canvas, { timestamp, duration });
       } else if (frame.format) {
         const buf = new Uint8Array(frame.allocationSize({ rect }));
