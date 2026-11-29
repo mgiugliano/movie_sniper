@@ -19,13 +19,13 @@ const only = process.argv[2];
 // BASE=https://... runs the suite against a deployed copy instead of the launcher.
 const BASE = process.env.BASE || `http://127.0.0.1:${PORT}/`;
 const server = process.env.BASE ? null : spawn(path.join(root, 'target/release/movie-sniper'), ['--no-open', '--port', String(PORT)], { stdio: 'ignore' });
-for (let i = 0; ; i++) { // wait until the app answers
+for (let i = 0; server; i++) { // wait until the launcher answers
   try { const r = await fetch(BASE); if (r.ok) break; } catch {}
   if (i > 50) throw new Error('app did not respond at ' + BASE);
   await new Promise((r) => setTimeout(r, 100));
 }
 
-const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ['--autoplay-policy=no-user-gesture-required', ...(process.env.CHROME_ARGS ? process.env.CHROME_ARGS.split(' ') : [])] });
+const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ['--autoplay-policy=no-user-gesture-required', ...(process.env.CHROME_ARG ? [process.env.CHROME_ARG] : [])] });
 const page = await browser.newPage();
 const logs = [];
 page.on('console', (m) => logs.push(`[${m.type()}] ${m.text()}`));
