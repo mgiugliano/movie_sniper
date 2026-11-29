@@ -98,11 +98,13 @@ async function exportCase(name, file, opts, viaHandle = false) {
 }
 
 const results = [];
+const FILE_MODE = BASE.startsWith('file:');
 async function test(name, fn) {
   if (only && !name.includes(only)) return;
+  if (FILE_MODE && name.startsWith('save-as path')) { console.log(`skip  ${name} (needs OPFS, unavailable on file://)`); return; }
   const t0 = Date.now();
   try {
-    const notes = await fn();
+    const notes = await Promise.race([fn(), new Promise((_, rej) => setTimeout(() => rej(new Error('timed out after 90 s')), 90000))]);
     results.push([name, 'ok', notes || '']);
     console.log(`ok    ${name} (${((Date.now() - t0) / 1000).toFixed(1)} s) ${notes || ''}`);
   } catch (e) {

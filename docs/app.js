@@ -33,7 +33,10 @@ const S = {
 };
 
 // ------------------------------------------------------------------ worker RPC
-const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+// The single-file (offline) build provides the worker as a Blob URL.
+const worker = window.__MSNIP_WORKER_URL
+  ? new Worker(window.__MSNIP_WORKER_URL)
+  : new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
 let nextId = 1;
 const pending = new Map();
 const listeners = new Map();
@@ -721,6 +724,7 @@ async function cleanupOpfs() {
 cleanupOpfs();
 
 let exportId = 0;
+const memBlobs = new Map(); // in-memory results (fallback when no file system is available)
 el.saveBtn.addEventListener('click', save);
 async function save() {
   if (!S.file || !S.planOk || S.exporting) return;
@@ -761,6 +765,13 @@ async function runExport(target, name) {
       el.progText.textContent = `${m.label} · ${(m.frac * 100).toFixed(0)}% · ${m.elapsed.toFixed(1)} s`;
     });
     exportId++;
+    if (r.target === 'memory') memBlobs.set(r.name, r.blob);
+    if (r.target === 'memory' && !window.__msnipTest) {
+      const url = URL.createObjectURL(r.blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => { URL.revokeObjectURL(url); memBlobs.delete(r.name); }, 120000);
+    }
     if (r.target === 'opfs' && !window.__msnipTest) {
       const root = await navigator.storage.getDirectory();
       const f = await (await root.getFileHandle(r.name)).getFile();
@@ -893,7 +904,7 @@ if (new URLSearchParams(location.search).has('test')) {
     async export() {
       const name = OPFS_PREFIX + Date.now() + '.' + S.ext;
       const r = await runExport({ kind: 'opfs', name }, outputName());
-      return { name, size: r.size, seconds: r.seconds, summary: r.summary };
+      return { name: r.target === 'memory' ? r.name : name, size: r.size, seconds: r.seconds, summary: r.summary, target: r.target };
     },
     // Exercises the File System Access writer (the Chrome "Save as" path)
     // with an OPFS file handle.
@@ -905,14 +916,16 @@ if (new URLSearchParams(location.search).has('test')) {
       return { name: r.target === 'handle' ? name : r.name, size: r.size, seconds: r.seconds, summary: r.summary, target: r.target, fellBack: r.fellBack };
     },
     async read(name, off, len) {
-      const root = await navigator.storage.getDirectory();
-      const f = await (await root.getFileHandle(name)).getFile();
+      const f = memBlobs.has(name) ? memBlobs.get(name) : await (await (await navigator.storage.getDirectory()).getFileHandle(name)).getFile();
       const buf = new Uint8Array(await f.slice(off, off + len).arrayBuffer());
       let s = '';
       for (let i = 0; i < buf.length; i += 0x8000) s += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
       return btoa(s);
     },
-    async remove(name) { const root = await navigator.storage.getDirectory(); await root.removeEntry(name); },
+    async remove(name) {
+      if (memBlobs.delete(name)) return;
+      const root = await navigator.storage.getDirectory(); await root.removeEntry(name);
+    },
     thumbsDrawn: () => thumbSlots.filter(Boolean).length,
   };
 }

@@ -78,13 +78,48 @@ WebAssembly core runs in a Web Worker and reads the file through
   storage (OPFS) and then downloaded with the chosen name. This path is
   implemented but has only been tested in Chrome so far. Very large outputs
   may hit the browser's storage quota.
+- **Offline file in Firefox or Safari:** the private storage is not available
+  to pages opened from disk, so the file is built in memory and downloaded.
 
-## Running it offline
+## Install it locally (use it offline)
 
-You can use the hosted page, or the standalone launcher. The launcher is a
-single executable that contains the whole app. It serves the app on
-`127.0.0.1` and opens it in your browser (as an app window when Chrome or
-Edge is installed).
+The whole app also comes as **one self-contained file**,
+[`movie-sniper.html`](docs/movie-sniper.html) (about 0.5 MB). It contains the
+page, the scripts and the WebAssembly core. It needs no internet connection,
+no server and no installation.
+
+1. **Download the file.** Use one of these:
+   - Right-click this link and choose **Save Link As…**:
+     https://blog.giugliano.info/movie_sniper/movie-sniper.html
+   - Or open
+     [docs/movie-sniper.html on GitHub](https://github.com/mgiugliano/movie_sniper/blob/main/docs/movie-sniper.html)
+     and click the **Download raw file** button.
+
+   Keep the name `movie-sniper.html` and save it anywhere, for example in
+   your Documents or Applications folder.
+2. **Open it.** Double-click the file, or drag it into a browser window. It
+   opens from `file://` and works exactly like the online version.
+   **Chrome or Edge** is recommended; you can set one of them as the default
+   app for this file (on macOS: right-click → Get Info → Open with).
+3. Optional: bookmark the page, or keep the file on your desktop, to start
+   it quickly next time.
+
+Notes:
+
+- Use the single file `movie-sniper.html`. Saving the online page with the
+  browser's **File → Save Page As** does **not** work, because browsers block
+  the separate script and WebAssembly files of a page opened from disk.
+- Saving from the offline file: in Chrome and Edge the **Save** button opens a
+  "Save as" dialog and writes straight to disk, as online. In Firefox and
+  Safari the result is built in memory and then downloaded, so very large
+  outputs need enough free memory.
+- To update, download the file again.
+
+### Alternative: the standalone launcher
+
+The launcher is a single executable that contains the whole app. It serves
+the app on `127.0.0.1` and opens it in your browser (as an app window when
+Chrome or Edge is installed). Build it from source:
 
 ```sh
 ./build.sh                      # builds everything (needs Rust and wasm-pack)
@@ -128,6 +163,7 @@ sh tests/gen_media.sh                # test videos (needs ffmpeg, test only)
 python3 tests/check_copy.py          # lossless cuts, checked frame by frame
 cd tests && npm install && cd ..
 node tests/e2e.mjs                   # end-to-end tests in headless Chrome
+BASE=file://$PWD/docs/movie-sniper.html node tests/e2e.mjs   # same, offline single file
 ```
 
 The lossless tests check that every output frame is bit-identical to the

@@ -14,5 +14,6 @@ mkdir -p docs/pkg
 cp -f web/index.html web/style.css web/app.js web/worker.js web/policy.js web/icon.svg docs/
 cp -f core/pkg/msnip_core.js core/pkg/msnip_core_bg.wasm docs/pkg/
 touch docs/.nojekyll
+python3 tools/bundle_single.py   # docs/movie-sniper.html: single-file offline copy
 cargo build --release -p movie-sniper
 ls -la docs docs/pkg target/release/movie-sniper

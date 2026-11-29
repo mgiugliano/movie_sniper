@@ -18,7 +18,8 @@ self.msReadAt = (offset, buf) => {
   buf.set(new Uint8Array(ab));
 };
 
-const ready = init();
+// The single-file (offline) build embeds the WebAssembly bytes.
+const ready = init(self.__MSNIP_WASM ? { module_or_path: self.__MSNIP_WASM } : undefined);
 
 function post(msg, transfer) { self.postMessage(msg, transfer || []); }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -265,6 +266,28 @@ class OpfsWriter {
   }
 }
 
+// Last resort (e.g. Firefox/Safari on a page opened from file://, where the
+// private file system is unavailable): build the file in memory as a Blob.
+class MemWriter {
+  constructor() { this.parts = []; this.pos = 0; }
+  async open() {}
+  async write(u8) { if (u8.byteLength) { this.parts.push(u8); this.pos += u8.byteLength; } }
+  async writeAt(pos, u8) {
+    let base = 0;
+    for (const part of this.parts) {
+      const end = base + part.byteLength;
+      for (let i = 0; i < u8.byteLength; i++) {
+        const p = pos + i;
+        if (p >= base && p < end) part[p - base] = u8[i];
+      }
+      base = end;
+      if (base >= pos + u8.byteLength) break;
+    }
+  }
+  async close() { this.blob = new Blob(this.parts, { type: 'application/octet-stream' }); this.parts = []; }
+  async abort() { this.parts = []; }
+}
+
 class Progress {
   constructor(id, weights) { this.id = id; this.w = weights; this.v = {}; this.last = 0; this.t0 = performance.now(); }
   set(phase, frac, label) {
@@ -327,13 +350,20 @@ async function doExport(m) {
     try {
       await writer.open();
     } catch (e) {
-      if (target !== 'handle') throw e;
       // The chosen file could not be opened for writing: fall back to the
-      // browser's private storage followed by a download.
-      outName = 'msnip-out-' + Date.now() + '.' + summary.ext;
-      writer = new OpfsWriter(outName);
-      target = 'opfs';
-      await writer.open();
+      // browser's private storage, then to memory; both end with a download.
+      try {
+        if (target !== 'handle') throw e;
+        outName = 'msnip-out-' + Date.now() + '.' + summary.ext;
+        writer = new OpfsWriter(outName);
+        target = 'opfs';
+        await writer.open();
+      } catch {
+        writer = new MemWriter();
+        target = 'memory';
+        outName = 'mem:' + Date.now();
+        await writer.open();
+      }
     }
     opened = true;
     let copied = 0;
@@ -350,7 +380,7 @@ async function doExport(m) {
     const size = job.output_size();
     await writer.close();
     prog.set('copy', 1, 'Done');
-    post({ type: 'exported', id: m.id, size, seconds: (performance.now() - t0) / 1000, summary, target, name: outName, fellBack: target !== m.target.kind });
+    post({ type: 'exported', id: m.id, size, seconds: (performance.now() - t0) / 1000, summary, target, name: outName, fellBack: target !== m.target.kind, blob: writer.blob || null });
   } catch (e) {
     if (opened) await writer.abort();
     const msg = errMsg(e);

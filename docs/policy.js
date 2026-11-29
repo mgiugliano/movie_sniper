@@ -9,7 +9,7 @@ export const QUALITY = {
   small: { bpp: 0.035, cap: 0.5, label: 'Smaller file' },
 };
 
-const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const clampP = (v, a, b) => Math.min(b, Math.max(a, v));
 
 /** Frame rate of the re-encoded output (speed-ups drop frames to the source rate). */
 export function outputFps(job, speed) {
@@ -23,8 +23,8 @@ export function videoBitrate(job, quality, speed) {
   const fps = outputFps(job, speed);
   const target = q.bpp * job.out_width * job.out_height * fps;
   const area = (job.crop_w * job.crop_h) / (job.coded_width * job.coded_height);
-  const srcEquivalent = job.src_bitrate * area * clamp(fps / (job.fps || 30), 0.5, 2);
-  return Math.round(clamp(Math.min(target, srcEquivalent * q.cap), 250e3, 150e6));
+  const srcEquivalent = job.src_bitrate * area * clampP(fps / (job.fps || 30), 0.5, 2);
+  return Math.round(clampP(Math.min(target, srcEquivalent * q.cap), 250e3, 150e6));
 }
 
 /** AAC bitrate (bits/s) for re-encoded audio with the given channel count. */
