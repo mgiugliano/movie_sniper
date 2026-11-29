@@ -3,7 +3,17 @@
 Trim, crop, mute, detach audio and change the speed of videos of any size,
 right in your browser. Nothing is uploaded and nothing needs to be installed.
 
-**Use it online:** https://blog.giugliano.info/movie_sniper/
+## Open the app
+
+**[▶ Launch Movie Sniper on GitHub Pages](https://blog.giugliano.info/movie_sniper/)**
+
+- Live app: https://blog.giugliano.info/movie_sniper/
+- GitHub Pages address: https://mgiugliano.github.io/movie_sniper/ (it
+  redirects to the link above, which is this account's custom domain)
+
+The app is served from the `docs/` folder of the `main` branch. It runs
+entirely in your browser; your videos are never uploaded. Chrome or Edge on a
+desktop is recommended.
 
 ## What it does
 
