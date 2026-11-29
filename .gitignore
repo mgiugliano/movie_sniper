@@ -1,0 +1,6 @@
+/target/
+**/node_modules/
+/core/pkg/
+/tests/media/
+/tests/out/
+.DS_Store
